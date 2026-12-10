@@ -1,0 +1,15 @@
+services:
+  campus:
+    build: .
+    ports:
+      - "${BIND_IP:-0.0.0.0}:${PORT:-3000}:3000"
+    environment:
+      ADMIN_USER: ${ADMIN_USER:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+    volumes:
+      - campus-data:/data
+    restart: unless-stopped
+    init: true
+volumes:
+  campus-data:

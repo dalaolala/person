@@ -1,0 +1,17 @@
+{
+  "name": "momo-campus",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test",
+    "test:ui": "node ui-check.mjs",
+    "backup": "node backup.js"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.2"
+  }
+}

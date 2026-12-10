@@ -1,0 +1,8 @@
+node_modules
+data
+backups
+.git
+*.log
+.env*
+*.test.js
+ui-check.mjs

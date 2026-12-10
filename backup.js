@@ -1,0 +1,10 @@
+import { DatabaseSync, backup } from 'node:sqlite';
+import { mkdirSync } from 'node:fs';
+import { resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+const root=dirname(fileURLToPath(import.meta.url));
+const destination=resolve(process.env.BACKUP_DIR||resolve(root,'backups'));
+mkdirSync(destination,{recursive:true});
+const db=new DatabaseSync(resolve(process.env.DATA_DIR||resolve(root,'data'),'campus.sqlite'),{readOnly:true});
+const target=resolve(destination,`campus-${new Date().toISOString().replace(/[:.]/g,'-')}.sqlite`);
+await backup(db,target);db.close();console.log(`备份完成：${target}`);

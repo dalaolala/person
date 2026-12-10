@@ -1,0 +1,50 @@
+﻿import { chromium } from '@playwright/test';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, rmSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { once } from 'node:events';
+import assert from 'node:assert/strict';
+const directory=mkdtempSync(join(tmpdir(),'campus-ui-'));
+const child=spawn(process.execPath,['server.js'],{env:{...process.env,PORT:'0',DATA_DIR:directory,ADMIN_USER:'tester',ADMIN_PASSWORD:'test-password-12345'},stdio:['ignore','pipe','pipe']});
+let browser;
+try{
+  const base=await new Promise((resolve,reject)=>{child.stdout.on('data',data=>{const match=String(data).match(/http:\/\/127\.0\.0\.1:\d+/);if(match)resolve(match[0])});child.on('exit',()=>reject(Error('server failed')))});
+  const executablePath=process.env.BROWSER_PATH||['C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe','C:/Program Files/Google/Chrome/Application/chrome.exe'].find(existsSync);
+  browser=await chromium.launch({headless:true,...(executablePath?{executablePath}:{})});
+  const page=await browser.newPage();const errors=[];page.on('pageerror',error=>errors.push(error.message));
+  await page.goto(base);await page.locator('#login-user').fill('tester');await page.locator('#login-password').fill('test-password-12345');await page.locator('#login-form button').click();await page.locator('#add').waitFor({state:'visible'});
+  await page.locator('#semester-start').fill('2026-09-07');await page.locator('#semester-weeks').fill('20');await page.locator('#semester-form button.primary').click();
+  await page.waitForFunction(()=>document.querySelector('#semester-status').textContent!=='未设置学期，固定课程按每周显示。');
+  await page.locator('#date-jump').fill('2026-09-07');await page.locator('#date-jump').dispatchEvent('change');
+  await page.locator('#add').click();await page.locator('#name').fill('测试课程');await page.locator('#form button[type=submit]').click();await page.locator('#editor').waitFor({state:'hidden'});assert.equal(await page.locator('.course').count(),1);
+  await page.locator('#add-note').click();await page.locator('#note-title').fill('测试记事');await page.locator('#note-form button[type=submit]').click();await page.locator('#note-editor').waitFor({state:'hidden'});
+  await page.locator('#task-add').click();await page.locator('#task-title').fill('测试作业');await page.locator('#task-form button.primary').click();await page.locator('#task-form').waitFor({state:'hidden'});
+  await page.locator('.task-row input').check();await page.locator('#task-filter').selectOption('done');await page.locator('.task-done').waitFor();
+  await page.reload();await page.locator('#add').waitFor({state:'visible'});await page.locator('#date-jump').fill('2026-09-07');await page.locator('#date-jump').dispatchEvent('change');assert.equal(await page.locator('.course').count(),1);assert.equal(await page.locator('.note-card').count(),1);
+  await page.locator('.course').click();await page.locator('#skip-once').click();await page.locator('#editor').waitFor({state:'hidden'});assert.equal(await page.locator('.course').count(),0);
+  await page.locator('#add').click();await page.locator('#name').fill('保存失败保留');await page.route('**/api/state',route=>route.request().method()==='PUT'?route.abort():route.continue());await page.locator('#form button[type=submit]').click();await page.waitForFunction(()=>document.querySelector('#error').textContent.length>0);assert.equal(await page.locator('#name').inputValue(),'保存失败保留');assert.equal(await page.locator('#editor').isVisible(),true);
+  assert.equal(await page.evaluate(()=>localStorage.length),0);assert.deepEqual(errors,[]);
+  await page.unroute('**/api/state');await page.locator('#cancel').click();
+  await page.locator('#admin-link').click();await page.locator('#admin-content').waitFor({state:'visible'});
+  const studentContext=await browser.newContext();const studentPage=await studentContext.newPage();studentPage.on('pageerror',error=>errors.push(error.message));
+  await studentPage.goto(base);await studentPage.locator('#auth-switch').click();
+  await studentPage.locator('#register-user').fill('student1');await studentPage.locator('#register-password').fill('student-password-123');await studentPage.locator('#register-confirm').fill('student-password-123');await studentPage.locator('#register-form button').click();
+  await studentPage.locator('#login-form').waitFor({state:'visible'});await studentPage.locator('#login-password').fill('student-password-123');await studentPage.locator('#login-form button').click();await studentPage.locator('#add').waitFor({state:'visible'});
+  assert.equal(await studentPage.locator('#admin-link').count(),0);assert.equal(await studentPage.locator('.note-card').count(),0);
+  await page.locator('#admin-refresh').click();await page.getByRole('cell',{name:'student1',exact:true}).waitFor();
+  let row=page.locator('tr').filter({has:page.getByRole('cell',{name:'student1',exact:true})});
+  await row.getByRole('button',{name:'编辑 / 重置密码'}).click();await page.locator('#user-name').fill('student2');await page.locator('#user-password').fill('changed-password-123');await page.locator('#user-form button[type=submit]').click();await page.locator('#user-editor').waitFor({state:'hidden'});
+  await studentPage.reload();await studentPage.locator('#login-form').waitFor({state:'visible'});await studentPage.locator('#login-user').fill('student2');await studentPage.locator('#login-password').fill('changed-password-123');await studentPage.locator('#login-form button').click();await studentPage.locator('#add').waitFor({state:'visible'});
+  row=page.locator('tr').filter({has:page.getByRole('cell',{name:'student2',exact:true})});page.on('dialog',dialog=>dialog.accept());
+  await row.getByRole('button',{name:'停用',exact:true}).click();await row.getByRole('cell',{name:'已停用',exact:true}).waitFor();
+  await studentPage.goto(base+'/admin.html');await studentPage.locator('#admin-status').filter({hasText:'请先登录或重新登录'}).waitFor();assert.equal(await studentPage.locator('#admin-content').isVisible(),false);
+  await row.getByRole('button',{name:'启用',exact:true}).click();await row.getByRole('cell',{name:'正常',exact:true}).waitFor();
+  await row.getByRole('button',{name:'删除',exact:true}).click();await page.waitForFunction(()=>!document.querySelector('#user-list').textContent.includes('student2'));
+  await studentContext.close();assert.deepEqual(errors,[]);
+  console.log('PASS: login, semester, course, notes, tasks, reload, cancellation, failed-save retention, no local storage writes');
+  console.log('PASS: registration, isolated accounts, admin edit/password reset, disable/enable, deletion and restricted admin access');
+}finally{
+  await browser?.close();if(child.exitCode===null){const exited=once(child,'exit');child.kill();await exited;}rmSync(directory,{recursive:true,force:true});
+}
+
