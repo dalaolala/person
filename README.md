@@ -67,6 +67,68 @@ docker compose cp campus:/app/backups ./docker-backups # 将备份复制到宿�
 
 前端和 API 由同一服务提供。对外部署时使用 HTTPS 反向代理，保留原始 Host，不要直接公开数据库目录。不能再通过双击 HTML 或纯静态托管运行。
 
+## Nginx 反向代理与 HTTPS
+
+以下示例适用于 **Nginx 安装在 Docker 宿主机上**，通过 `https://campus.example.com` 访问应用。先将域名解析到服务器 IP，安装 Nginx，并准备该域名的有效 TLS 证书。将示例中的域名、证书路径替换为实际值。公网开放 80、443 端口即可。
+
+在项目目录的 `.env` 中配置（保留已有的其他配置）：
+
+```dotenv
+BIND_IP=127.0.0.1
+PORT=3000
+COOKIE_SECURE=true
+```
+
+执行 `bash install.sh` 应用配置。这样应用端口仅绑定宿主机回环地址；浏览器统一使用 HTTPS 域名访问，`Secure` 登录 Cookie 不会通过普通 HTTP 发送。
+
+将以下配置保存为 `/etc/nginx/conf.d/campus.conf`。证书文件必须已经存在，否则 Nginx 配置检查无法通过：
+
+```nginx
+server {
+    listen 80;
+    server_name campus.example.com;
+    return 301 https://campus.example.com$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    server_name campus.example.com;
+
+    ssl_certificate /etc/letsencrypt/live/campus.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/campus.example.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    client_max_body_size 5m;
+
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_connect_timeout 10s;
+        proxy_read_timeout 60s;
+    }
+}
+```
+
+前端与 `/api/` 使用同一个代理入口；不要单独设置静态站点目录，也不要缓存 API 响应。应用会校验请求 Origin 与 Host 是否一致，必须保留 `Host`，否则登录、注册或保存可能返回 403。示例使用域名根路径部署，不支持直接照搬为 `/campus/` 子路径。
+
+检查并重载配置（适用于 systemd 系统）：
+
+```bash
+sudo nginx -t
+sudo systemctl reload nginx
+curl -I https://campus.example.com/
+```
+
+在浏览器访问 `https://campus.example.com`，检查登录、刷新后登录状态以及课程保存。证书需要配置自动续期；续期后应重载 Nginx。
+
+如果 Nginx 也运行在容器中，`127.0.0.1` 指向 Nginx 容器自身。应将两个服务加入同一 Docker 网络，并使用 `proxy_pass http://campus:3000;`；此时可以删除应用的 `ports` 映射，由 Nginx 对外发布 80、443。应用仍需设置 `COOKIE_SECURE=true`，保留上述代理请求头。
+
+常见问题：502 时检查 `docker compose ps`、`docker compose logs campus` 以及上游端口；登录后立即失效时确认使用 HTTPS 且 Cookie 未被浏览器拦截；403 时检查代理是否保留原始 Host。
+
 ## 数据与导入
 
 打开页面先从服务器加载；保存成功才更新界面。失败保留表单并提示错误；两个页面修改同一版本时，后提交者收到冲突提示，须保留填写内容并刷新后重试。
