@@ -29,12 +29,13 @@ header small{margin-left:8px;padding-left:18px;border-left:1px solid var(--line)
 .server-tools button:hover{background:#e2edff}
 
 /* Hero */
-.heading{display:flex;align-items:center;justify-content:space-between;gap:20px;margin:24px 0 14px;padding:28px 32px;border:1px solid #fff;border-radius:24px;background:linear-gradient(135deg,#e9f3ff,#f3ecff 58%,#fff);box-shadow:var(--shadow)}
-.heading>div{min-width:0}
-.heading h1{margin:10px 0 8px;font-size:34px;font-weight:700;letter-spacing:-1.2px}
-.heading p:last-child{color:#6e6e73;font-size:14px}
-.heading #add{flex:0 0 auto;min-height:46px;border-radius:14px;padding:12px 22px;font-size:14px}
-.tip{display:flex;justify-content:space-between;gap:12px;padding:0 4px 16px;color:#6e6e73;font-size:12px}
+.heading{display:flex;align-items:center;justify-content:space-between;gap:16px;margin:14px 0 8px;padding:14px 20px;border:1px solid #fff;border-radius:18px;background:linear-gradient(135deg,#e9f3ff,#f3ecff 58%,#fff);box-shadow:var(--shadow)}
+.heading>div{display:flex;align-items:center;flex-wrap:wrap;gap:5px 12px;min-width:0}
+.heading h1{order:1;margin:0;font-size:23px;font-weight:700;letter-spacing:-.6px;line-height:1.3}
+.heading .eyebrow{order:2;padding:3px 9px;border:1px solid rgba(255,255,255,.8);border-radius:999px;background:rgba(255,255,255,.66);color:#8a8a90;font-size:9px;letter-spacing:1.2px;line-height:1.4}
+.heading p:last-child{order:3;color:#6e6e73;font-size:12px;line-height:1.5}
+.heading #add{flex:0 0 auto;min-height:40px;border-radius:12px;padding:9px 18px;font-size:13px}
+.tip{display:flex;justify-content:space-between;gap:12px;padding:0 4px 10px;color:#6e6e73;font-size:11px}
 .tip span{color:var(--muted)}
 
 /* 通用面板 */
@@ -189,12 +190,13 @@ input:focus,select:focus,textarea:focus{border-color:var(--green);box-shadow:0 0
   header small{margin-left:6px;padding-left:12px;font-size:10px}
   .server-tools{margin-bottom:4px;font-size:11px}
   .server-tools button{padding:7px 10px;font-size:11px}
-  .heading{align-items:center;gap:10px;margin:14px 0 12px;padding:20px 18px;border-radius:20px}
-  .heading h1{margin:8px 0;font-size:26px;letter-spacing:-.8px}
-  .heading p:last-child{font-size:11px;line-height:1.6}
-  .eyebrow{font-size:8px;letter-spacing:1.2px}
-  .heading #add{min-height:44px;padding:10px 12px;border-radius:12px;font-size:11px;white-space:nowrap}
-  .tip{padding:0 2px 12px;font-size:10px;gap:5px}
+  .heading{gap:10px;margin:12px 0 10px;padding:12px 14px;border-radius:16px}
+  .heading>div{gap:4px 8px}
+  .heading h1{font-size:20px;letter-spacing:-.4px}
+  .heading .eyebrow{display:none}
+  .heading p:last-child{flex-basis:100%;font-size:11px;line-height:1.5}
+  .heading #add{min-height:38px;padding:8px 11px;border-radius:11px;font-size:11px;white-space:nowrap}
+  .tip{padding:0 2px 10px;font-size:10px;gap:5px}
   .tip span{font-size:9px}
   .calendar-panel,.notes-panel{padding:14px 12px;border-radius:16px;margin-bottom:12px}
   .calendar-top{display:block;margin-bottom:12px}
@@ -242,8 +244,8 @@ input:focus,select:focus,textarea:focus{border-color:var(--green);box-shadow:0 0
 }
 @media(max-width:360px){
   main{padding-left:12px;padding-right:12px}
-  .heading h1{font-size:22px}
-  .heading #add{padding:9px;font-size:10px}
+  .heading h1{font-size:18px}
+  .heading #add{padding:7px 9px;font-size:10px}
   .calendar-controls{gap:4px}
   .calendar-day,.compact .calendar-day{min-height:39px;font-size:11px}
   .week-navigation strong{font-size:9px}

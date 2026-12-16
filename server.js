@@ -12,7 +12,8 @@ const db = new DatabaseSync(resolve(dataDir, 'campus.sqlite'));
 db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;
   CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, username TEXT NOT NULL COLLATE NOCASE UNIQUE, salt TEXT NOT NULL, hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user', disabled INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS user_states (user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, revision INTEGER NOT NULL, payload TEXT NOT NULL);
-  CREATE TABLE IF NOT EXISTS user_sessions (token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires INTEGER NOT NULL);`);
+  CREATE TABLE IF NOT EXISTS user_sessions (token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS demo_seeded (user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE);`);
 const emptyState=()=>({courses:[],notes:[],student:{semester:null,tasks:[]}});
 const demoCourses=()=>[
   {id:'demo-mon-marxism',name:'马克思主义基本原理',day:0,start:'08:00',end:'09:40',place:'教学楼 A302',type:'课程',note:'导论：马克思主义的创立与发展',color:'sage',repeat:'weekly',date:null,fromWeek:1,toWeek:16,parity:'all'},
@@ -47,7 +48,19 @@ transaction(()=>{
     const {salt,hash}=passwordRecord(password);
     const result=db.prepare("INSERT INTO users(username,salt,hash,role,created_at) VALUES (?,?,?,'admin',?)").run(username,salt,hash,Date.now());
     db.prepare('INSERT INTO user_states VALUES (?,0,?)').run(result.lastInsertRowid,JSON.stringify({...emptyState(),courses:demoCourses()}));
+    db.prepare('INSERT INTO demo_seeded VALUES (?)').run(result.lastInsertRowid);
     if(!process.env.ADMIN_PASSWORD)console.log(`首次登录账号：${username}\n首次登录密码：${password}\n请妥善保存，后续启动不会再次显示。`);
+  }
+  // 升级已有账号：从未记录过默认课表的空课表账号补一份初始安排，之后删空也不会重复生成。
+  for(const user of db.prepare('SELECT u.id FROM users u LEFT JOIN demo_seeded d ON d.user_id=u.id WHERE d.user_id IS NULL').all()){
+    const row=db.prepare('SELECT payload FROM user_states WHERE user_id=?').get(user.id);
+    const state=row?JSON.parse(row.payload):emptyState();
+    if(!state.courses?.length){
+      state.courses=demoCourses();
+      if(row)db.prepare('UPDATE user_states SET payload=?,revision=revision+1 WHERE user_id=?').run(JSON.stringify(state),user.id);
+      else db.prepare('INSERT INTO user_states VALUES (?,0,?)').run(user.id,JSON.stringify(state));
+    }
+    db.prepare('INSERT OR IGNORE INTO demo_seeded VALUES (?)').run(user.id);
   }
 });
 const publicUser=user=>({id:user.id,username:user.username,role:user.role,disabled:!!user.disabled,createdAt:user.created_at});
@@ -100,6 +113,7 @@ const server = http.createServer(async (req,res) => {
         transaction(()=>{
           const result=db.prepare("INSERT INTO users(username,salt,hash,role,created_at) VALUES (?,?,?,'user',?)").run(input.username,salt,hash,now);
           db.prepare('INSERT INTO user_states VALUES (?,0,?)').run(result.lastInsertRowid,JSON.stringify({...emptyState(),courses:demoCourses()}));
+          db.prepare('INSERT INTO demo_seeded VALUES (?)').run(result.lastInsertRowid);
         });
         return send(201,{ok:true});
       }
