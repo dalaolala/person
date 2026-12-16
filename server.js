@@ -14,6 +14,18 @@ db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=
   CREATE TABLE IF NOT EXISTS user_states (user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, revision INTEGER NOT NULL, payload TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS user_sessions (token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires INTEGER NOT NULL);`);
 const emptyState=()=>({courses:[],notes:[],student:{semester:null,tasks:[]}});
+const demoCourses=()=>[
+  {id:'demo-mon-marxism',name:'马克思主义基本原理',day:0,start:'08:00',end:'09:40',place:'教学楼 A302',type:'课程',note:'导论：马克思主义的创立与发展',color:'sage',repeat:'weekly',date:null,fromWeek:1,toWeek:16,parity:'all'},
+  {id:'demo-mon-philosophy',name:'马克思主义哲学',day:0,start:'10:00',end:'11:40',place:'教学楼 A305',type:'课程',note:'唯物论与辩证法专题',color:'lavender',repeat:'weekly',date:null,fromWeek:1,toWeek:16,parity:'all'},
+  {id:'demo-tue-history',name:'中国近现代史纲要',day:1,start:'08:00',end:'09:40',place:'教学楼 B201',type:'课程',note:'复习思考题：近代中国的出路',color:'peach',repeat:'weekly',date:null,fromWeek:1,toWeek:16,parity:'all'},
+  {id:'demo-tue-sinicization',name:'毛中特理论体系概论',day:1,start:'14:00',end:'15:40',place:'教学楼 B203',type:'课程',note:'课堂讨论：理论创新与实践',color:'sage',repeat:'weekly',date:null,fromWeek:1,toWeek:16,parity:'all'},
+  {id:'demo-wed-economy',name:'马克思主义政治经济学',day:2,start:'08:00',end:'09:40',place:'教学楼 A108',type:'课程',note:'商品与价值规律',color:'sage',repeat:'weekly',date:null,fromWeek:1,toWeek:16,parity:'all'},
+  {id:'demo-wed-reading',name:'经典著作研读会',day:2,start:'16:00',end:'17:30',place:'图书馆 研讨室 2',type:'组会',note:'本周研读《共产党宣言》',color:'lavender',repeat:'weekly',date:null,fromWeek:1,toWeek:16,parity:'all'},
+  {id:'demo-thu-edu',name:'思想政治教育学原理',day:3,start:'10:00',end:'11:40',place:'教学楼 C302',type:'课程',note:'准备课程论文提纲',color:'peach',repeat:'weekly',date:null,fromWeek:1,toWeek:16,parity:'all'},
+  {id:'demo-fri-socialism',name:'科学社会主义概论',day:4,start:'10:00',end:'11:40',place:'教学楼 A210',type:'课程',note:'',color:'lavender',repeat:'weekly',date:null,fromWeek:1,toWeek:16,parity:'all'},
+  {id:'demo-wed-study',name:'自习时间',day:2,start:'19:00',end:'21:00',place:'图书馆 3 层',type:'自习',note:'整理原著读书笔记',color:'sage',repeat:'weekly',date:null,fromWeek:1,toWeek:16,parity:'all'}
+];
+
 function passwordRecord(password){const salt=randomBytes(16).toString('hex');return {salt,hash:scryptSync(password,salt,64).toString('hex')};}
 function transaction(action){db.exec('BEGIN IMMEDIATE');try{const result=action();db.exec('COMMIT');return result;}catch(error){db.exec('ROLLBACK');throw error;}}
 // Migrate the former personal account and its data exactly once, atomically.
@@ -34,7 +46,7 @@ transaction(()=>{
     if(password.length<12||password.length>128)throw Error('ADMIN_PASSWORD 需要 12～128 个字符');
     const {salt,hash}=passwordRecord(password);
     const result=db.prepare("INSERT INTO users(username,salt,hash,role,created_at) VALUES (?,?,?,'admin',?)").run(username,salt,hash,Date.now());
-    db.prepare('INSERT INTO user_states VALUES (?,0,?)').run(result.lastInsertRowid,JSON.stringify(emptyState()));
+    db.prepare('INSERT INTO user_states VALUES (?,0,?)').run(result.lastInsertRowid,JSON.stringify({...emptyState(),courses:demoCourses()}));
     if(!process.env.ADMIN_PASSWORD)console.log(`首次登录账号：${username}\n首次登录密码：${password}\n请妥善保存，后续启动不会再次显示。`);
   }
 });
@@ -87,7 +99,7 @@ const server = http.createServer(async (req,res) => {
         const {salt,hash}=passwordRecord(input.password);
         transaction(()=>{
           const result=db.prepare("INSERT INTO users(username,salt,hash,role,created_at) VALUES (?,?,?,'user',?)").run(input.username,salt,hash,now);
-          db.prepare('INSERT INTO user_states VALUES (?,0,?)').run(result.lastInsertRowid,JSON.stringify(emptyState()));
+          db.prepare('INSERT INTO user_states VALUES (?,0,?)').run(result.lastInsertRowid,JSON.stringify({...emptyState(),courses:demoCourses()}));
         });
         return send(201,{ok:true});
       }

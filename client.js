@@ -20,13 +20,43 @@ gate.innerHTML='<div class="auth-brand"><span class="auth-mark" aria-hidden="tru
 document.body.append(gate);
 const status=document.getElementById('connection-status');
 let started=false;
+function setupHomePanels(){
+  const cards=[
+    ['semester','学','学期设置','设置开学日期与教学周，课表按周计算',()=>document.getElementById('semester-form')?.closest('.notes-panel')],
+    ['calendar','历','日历与日期','按月查看课程分布，快速跳转到某一天',()=>document.querySelector('.calendar-panel')],
+    ['notes','记','小记卡片','随手记下提醒与小纸条，不再忘事',()=>document.getElementById('add-note')?.closest('.notes-panel')],
+    ['tasks','作','作业与截止日期','作业清单与截止日期，完成后可勾选',()=>document.getElementById('task-add')?.closest('.notes-panel')]
+  ].map(([key,glyph,title,hint,resolve])=>({key,glyph,title,hint,panel:resolve()}));
+  const first=cards.find(item=>item.panel)?.panel;if(!first)return;
+  const wrap=document.createElement('div');wrap.className='home-cards';first.before(wrap);
+  const weekNav=document.querySelector('.week-navigation'),days=document.getElementById('days'),schedule=document.getElementById('schedule');
+  if(weekNav&&days&&schedule)wrap.before(weekNav,days,schedule);
+  for(const {key,glyph,title,hint,panel} of cards){
+    if(!panel||panel.dataset.collapsible)continue;
+    panel.dataset.collapsible=key;
+    const ownHeading=panel.querySelector(':scope > h2');if(ownHeading)ownHeading.remove();
+    const toggle=document.createElement('button');toggle.type='button';toggle.id='panel-toggle-'+key;toggle.className='panel-toggle';toggle.setAttribute('aria-expanded','false');
+    const icon=document.createElement('span');icon.className='panel-toggle-icon';icon.setAttribute('aria-hidden','true');icon.textContent=glyph;
+    const text=document.createElement('span');text.className='panel-toggle-text';
+    const label=document.createElement('span');label.className='panel-toggle-title';label.textContent=title;
+    const sub=document.createElement('span');sub.className='panel-toggle-hint';sub.textContent=hint;
+    text.append(label,sub);
+    const chevron=document.createElement('span');chevron.className='panel-toggle-chevron';chevron.setAttribute('aria-hidden','true');
+    toggle.append(icon,text,chevron);
+    const body=document.createElement('div');body.className='panel-body';
+    while(panel.firstChild)body.append(panel.firstChild);
+    panel.append(toggle,body);panel.classList.add('is-collapsed');
+    toggle.onclick=()=>{const open=toggle.getAttribute('aria-expanded')==='true';toggle.setAttribute('aria-expanded',String(!open));panel.classList.toggle('is-collapsed',open)};
+    panel.remove();wrap.append(panel);
+  }
+}
 async function boot(){
   status.textContent='正在加载服务器数据…';document.getElementById('connection-retry').hidden=true;
   try{
     const {user}=await api('/api/me');
     const loaded=await api('/api/state');serverRevision=loaded.revision;serverState={courses:loaded.courses,notes:loaded.notes,student:loaded.student};
     for(const source of ['script.js','calendar.js','notes.js','student.js'])await new Promise((resolve,reject)=>{const script=document.createElement('script');script.src=source;script.onload=resolve;script.onerror=()=>reject(Error('页面加载失败，请刷新重试'));document.body.append(script)});
-    started=true;gate.remove();document.querySelector('main').hidden=false;
+    started=true;gate.remove();document.querySelector('main').hidden=false;setupHomePanels();
     const tools=document.createElement('div');tools.className='server-tools';tools.innerHTML='<span></span><button id="import-legacy">导入原浏览器数据</button><button id="logout">退出登录</button>';
     document.querySelector('header').after(tools);
     tools.querySelector('span').textContent=user.username;
