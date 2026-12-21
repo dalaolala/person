@@ -11,7 +11,7 @@
 set -euo pipefail
 
 APP_NAME="VLESS-TLS-WS"
-VERSION="1.1.0"
+VERSION="1.1.1"
 
 # ---------- 路径常量 ----------
 BASE_DIR="/etc/vless-tls-ws"
@@ -647,9 +647,9 @@ obtain_cert() {
   ensure_acme "$email"
 
   local keyflag="--ecc"
-  if [[ -d "${ACME_HOME}/${domain}_ecc" ]]; then
+  if [[ -f "${ACME_HOME}/${domain}_ecc/${domain}.cer" ]]; then
     local renew_out
-    info "检测到 acme.sh 历史目录（证书已过期或临期），尝试续期而非重新签发..."
+    info "检测到 acme.sh 历史证书（已过期或临期），尝试续期而非重新签发..."
     if renew_out="$(acme_cmd --renew -d "$domain" --ecc --server "$ACME_SERVER" 2>&1)"; then
       :
     else
@@ -658,10 +658,10 @@ obtain_cert() {
       echo "$renew_out" | tail -n 15 >&2
       die "请检查域名解析/80 端口后执行：${ACME_SH} --home ${ACME_HOME} --renew -d ${domain} --ecc --server ${ACME_SERVER} --force"
     fi
-  elif [[ -d "${ACME_HOME}/${domain}" ]]; then
+  elif [[ -f "${ACME_HOME}/${domain}/${domain}.cer" ]]; then
     keyflag=""
     local renew_out
-    info "检测到 acme.sh 历史目录（RSA），尝试续期而非重新签发..."
+    info "检测到 acme.sh 历史证书（RSA，已过期或临期），尝试续期而非重新签发..."
     if renew_out="$(acme_cmd --renew -d "$domain" --server "$ACME_SERVER" 2>&1)"; then
       :
     else
@@ -672,10 +672,19 @@ obtain_cert() {
     fi
   else
     keyflag="--ecc"
+    # 清理上次申请失败留下的无证书残留目录，避免干扰重新签发
+    if [[ -d "${ACME_HOME}/${domain}_ecc" && ! -f "${ACME_HOME}/${domain}_ecc/${domain}.cer" ]]; then
+      warn "发现上次申请失败残留的 acme.sh 目录（无证书文件），清理后重新申请..."
+      rm -rf "${ACME_HOME}/${domain}_ecc" 2>/dev/null || true
+    fi
+    if [[ -d "${ACME_HOME}/${domain}" && ! -f "${ACME_HOME}/${domain}/${domain}.cer" ]]; then
+      warn "发现上次申请失败残留的 acme.sh 目录（无证书文件），清理后重新申请..."
+      rm -rf "${ACME_HOME}/${domain}" 2>/dev/null || true
+    fi
     info "向 ${ACME_SERVER} 申请证书（域名：${domain}，邮箱：${email}）..."
     acme_cmd --register-account -m "$email" --server "$ACME_SERVER" >>"$LOG_FILE" 2>&1 || true
     local issue_out
-    if issue_out="$(acme_cmd --issue --server "$ACME_SERVER" -d "$domain" --webroot "$WEBROOT" --keylength ec-256 -m "$email" 2>&1)"; then
+    if issue_out="$(acme_cmd --issue --server "$ACME_SERVER" -d "$domain" --webroot "$WEBROOT" --keylength ec-384 -m "$email" 2>&1)"; then
       :
     else
       echo "$issue_out" >>"$LOG_FILE" 2>/dev/null || true
