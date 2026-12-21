@@ -11,7 +11,7 @@
 set -euo pipefail
 
 APP_NAME="VLESS-TLS-WS"
-VERSION="1.1.1"
+VERSION="1.1.3"
 
 # ---------- 路径常量 ----------
 BASE_DIR="/etc/vless-tls-ws"
@@ -683,21 +683,40 @@ obtain_cert() {
     fi
     info "向 ${ACME_SERVER} 申请证书（域名：${domain}，邮箱：${email}）..."
     acme_cmd --register-account -m "$email" --server "$ACME_SERVER" >>"$LOG_FILE" 2>&1 || true
-    local issue_out
-    if issue_out="$(acme_cmd --issue --server "$ACME_SERVER" -d "$domain" --webroot "$WEBROOT" --keylength ec-384 -m "$email" 2>&1)"; then
-      :
-    else
+    local issue_out attempt listen80
+    local -a issue_args=(--issue --server "$ACME_SERVER" -d "$domain" --webroot "$WEBROOT" --keylength ec-384 -m "$email")
+    for attempt in 1 2; do
+      if issue_out="$(acme_cmd "${issue_args[@]}" 2>&1)"; then
+        break
+      fi
       echo "$issue_out" >>"$LOG_FILE" 2>/dev/null || true
+      if [[ "$attempt" -eq 1 && "${ACME_RETRY_ON_TIMEOUT:-1}" != "0" && "$issue_out" == *"Timeout during connect"* ]]; then
+        warn "HTTP-01 校验连接超时（可能是瞬时网络波动或防火墙拦截），5 秒后自动重试一次..."
+        sleep 5
+        continue
+      fi
       err "证书申请失败（日志：${LOG_FILE}）："
       echo "$issue_out" | tail -n 20 >&2
       echo >&2
+      if command -v ss >/dev/null 2>&1; then
+        listen80="$(ss -ltnp 2>/dev/null | grep -E '[:.]80[[:space:]]' || true)"
+        if [[ -n "$listen80" ]]; then
+          echo "当前 80 端口监听：" >&2
+          printf '%s\n' "$listen80" >&2
+        else
+          echo "警告：本机未发现 80 端口监听" >&2
+        fi
+      fi
+      echo "当前域名解析：$(resolved_domain_ips "$domain" | tr '\n' ' ')" >&2
+      echo >&2
       echo "排查建议：" >&2
       echo "  1. 确认域名 ${domain} 的 A/AAAA 记录已解析到本机公网 IP" >&2
-      echo "  2. 确认云安全组与防火墙已放行 80 端口" >&2
-      echo "  3. 检查是否触发了 Let's Encrypt 频率限制（同一域名每周重复签发上限）" >&2
-      echo "  4. 若本机网络无法访问 Let's Encrypt，可稍后重试；已有有效证书不会被重复申请" >&2
+      echo "  2. 确认云安全组与防火墙已放行 80 端口（纯 IPv6 需单独放行 IPv6 TCP 80/443）" >&2
+      echo "  3. 在其它机器测试：curl -6 http://${domain}/ （失败回滚后旧 challenge 链接返回 404 属正常）" >&2
+      echo "  4. 检查是否触发了 Let's Encrypt 频率限制（同一域名每周重复签发上限）" >&2
+      echo "  5. 若本机网络无法访问 Let's Encrypt，可稍后重试；已有有效证书不会被重复申请" >&2
       die "SSL 证书申请失败，安装中止"
-    fi
+    done
   fi
 
   if ! deploy_acme_cert "$domain" "$keyflag"; then
@@ -760,6 +779,37 @@ EOF
     return 1
   fi
   nginx_reload_or_start || { err "Nginx 启动/重载失败，请查看日志：${LOG_FILE}"; return 1; }
+}
+
+# 申请证书前自检：确认 Nginx 引导配置能通过本机回环提供 HTTP-01 校验文件
+verify_http01_bootstrap() {
+  local domain="$1" endpoint probe name expect body=""
+  probe="$(date +%s)-$$-${RANDOM}"
+  name="__vless_probe_${probe}"
+  expect="ok-${probe}"
+  mkdir -p "${WEBROOT}/.well-known/acme-challenge"
+  printf '%s' "$expect" > "${WEBROOT}/.well-known/acme-challenge/${name}"
+  chmod 644 "${WEBROOT}/.well-known/acme-challenge/${name}" 2>/dev/null || true
+  endpoint="$(current_loopback_endpoint)"
+  if ! command -v curl >/dev/null 2>&1; then
+    rm -f "${WEBROOT}/.well-known/acme-challenge/${name}" 2>/dev/null || true
+    warn "未找到 curl，跳过 HTTP-01 本地预检"
+    return 0
+  fi
+  body="$(curl -fsS --noproxy '*' --max-time 5 --resolve "${domain}:80:${endpoint}" \
+    "http://${domain}/.well-known/acme-challenge/${name}" 2>/dev/null || true)"
+  rm -f "${WEBROOT}/.well-known/acme-challenge/${name}" 2>/dev/null || true
+  if [[ "$body" == "$expect" ]]; then
+    ok "HTTP-01 本地预检通过：Nginx 可通过 ${endpoint}:80 提供校验文件"
+    return 0
+  fi
+  err "HTTP-01 本地预检失败：无法通过 Nginx（${endpoint}:80）获取校验文件"
+  if command -v ss >/dev/null 2>&1; then
+    err "当前 80 端口监听情况："
+    ss -ltnp 2>/dev/null | grep -E '[:.]80[[:space:]]' >&2 || err "  （未发现 80 端口监听）"
+  fi
+  err "请检查 ${NGINX_CONF}、Nginx 错误日志以及 ${WEBROOT} 目录权限"
+  return 1
 }
 
 # 正式配置：443 终止 TLS，普通请求返回伪装站点，指定 WS 路径反代到本机 Xray
@@ -1132,6 +1182,21 @@ do_install() {
 
   check_web_ports
 
+  # 防火墙必须在申请证书前放行：Let's Encrypt 的 HTTP-01 校验需要访问 80 端口
+  open_port 80
+  open_port 443
+  if command -v iptables >/dev/null 2>&1 && iptables -L INPUT -n 2>/dev/null | grep -q "DROP"; then
+    warn "检测到 iptables DROP 策略，请确保已放行 80/443 端口，否则证书申请可能失败"
+  fi
+  if command -v ip6tables >/dev/null 2>&1 && ip6tables -L INPUT -n 2>/dev/null | grep -q "DROP"; then
+    warn "检测到 ip6tables DROP 策略，请确保已放行 IPv6 的 80/443 端口，否则纯 IPv6 证书申请会失败"
+  fi
+  if [[ "$IP_MODE" == "ipv6" ]] && command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+    if ufw status verbose 2>/dev/null | grep -Eiq '^IPv6:[[:space:]]*no'; then
+      warn "检测到 UFW 未启用 IPv6 支持（IPv6: no），纯 IPv6 模式下可能无法放行 [::]:80/443，请检查 /etc/default/ufw"
+    fi
+  fi
+
   local picked
   picked="$(pick_internal_port "$internal_port" || true)"
   [[ -n "$picked" ]] || die "无法找到空闲的内部端口"
@@ -1173,10 +1238,14 @@ do_install() {
   write_camo_page
   ok "默认伪装页面已生成: ${SITE_ROOT}/index.html"
 
-  # Nginx HTTP 引导 → 申请/复用证书 → 写入正式 HTTPS 配置
+  # Nginx HTTP 引导 → 本地预检 → 申请/复用证书 → 写入正式 HTTPS 配置
   if ! write_bootstrap_nginx_conf "$domain"; then
     restore_nginx_conf
     die "Nginx 引导配置失败，安装中止"
+  fi
+  if ! verify_http01_bootstrap "$domain"; then
+    restore_nginx_conf
+    die "Nginx HTTP-01 引导自检失败，安装中止"
   fi
 
   if ! ( obtain_cert "$domain" "$email" ); then
@@ -1212,13 +1281,6 @@ do_install() {
     die "Xray 服务未能保持运行，已回滚 Nginx 配置"
   fi
   ok "Xray 服务已启动并设为开机自启（仅监听 $(current_loopback_endpoint):${internal_port}）"
-
-  # 防火墙
-  open_port 80
-  open_port 443
-  if command -v iptables >/dev/null 2>&1 && iptables -L INPUT -n 2>/dev/null | grep -q "DROP"; then
-    warn "检测到 iptables DROP 策略，如无法连接请手动放行 80/443 端口"
-  fi
 
   # 写入安装信息
   cat > "$INFO_FILE" <<EOF
