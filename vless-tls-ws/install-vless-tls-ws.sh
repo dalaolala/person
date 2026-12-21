@@ -11,7 +11,7 @@
 set -euo pipefail
 
 APP_NAME="VLESS-TLS-WS"
-VERSION="1.0.0"
+VERSION="1.1.0"
 
 # ---------- 路径常量 ----------
 BASE_DIR="/etc/vless-tls-ws"
@@ -40,6 +40,8 @@ WS_PATH=""
 INTERNAL_PORT="10000"
 SITE_TITLE="Nimbus Studio"
 CERT_MIN_DAYS="${CERT_MIN_DAYS:-7}"
+# 网络监听模式：auto=自动（IPv4，如支持 IPv6 则同时监听），ipv6=纯 IPv6（仅 IPv6 监听，内部回环使用 ::1）
+IP_MODE="${IP_MODE:-auto}"
 
 # 可选：自定义下载镜像前缀，例如 XRAY_MIRROR="https://ghfast.top/" bash $0 install
 XRAY_MIRROR="${XRAY_MIRROR:-}"
@@ -57,7 +59,7 @@ ${APP_NAME} 管理脚本
 
 用法:
   bash $0                          交互式菜单（推荐）
-  bash $0 install [-d 域名] [-e 邮箱] [-p WS路径] [-i 内部端口]
+  bash $0 install [-d 域名] [-e 邮箱] [-p WS路径] [-i 内部端口] [-6]
   bash $0 status                   查看服务状态、证书与客户端链接
   bash $0 uninstall [-y]           卸载（-y 跳过确认）
   bash $0 -h                       显示帮助
@@ -66,11 +68,15 @@ ${APP_NAME} 管理脚本
   -d  服务器域名（需已解析到本机，申请证书必需）
   -e  证书申请邮箱（默认 admin@域名）
   -p  WebSocket 路径，例如 /ws（默认随机生成 /ws-xxxxxxxx）
-  -i  Xray 内部监听端口（仅监听 127.0.0.1，默认 10000，被占用时自动选择空闲端口）
+  -i  Xray 内部监听端口（仅监听本机回环 127.0.0.1 或 ::1，默认 10000，被占用时自动选择空闲端口）
+  -6, --ipv6  纯 IPv6 模式：Nginx 仅监听 IPv6，Xray 内部回环使用 ::1（适用于无 IPv4 的主机）
+  --auto      自动模式：监听 IPv4，如系统支持 IPv6 则同时监听 IPv6（默认）
   -y  卸载时跳过确认
 
 说明:
   - 自动安装 Nginx + Xray-core，使用 acme.sh 申请 Let's Encrypt 证书
+  - 交互式安装时可选择网络模式：自动（IPv4 + IPv6）或纯 IPv6
+  - 纯 IPv6 模式下域名必须存在 AAAA 记录，且系统需启用 IPv6 与 ::1 回环地址
   - 若已存在覆盖该域名且剩余有效期不少于 ${CERT_MIN_DAYS} 天的证书，将直接复用，不会重复申请
   - 443 端口由 Nginx 终止 TLS 并伪装为普通网站，WebSocket 路径反向代理到本机 Xray
 EOF
@@ -110,6 +116,29 @@ xray_bin() {
 ipv6_enabled() {
   [[ -f /proc/net/if_inet6 ]] || return 1
   [[ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 1)" != "1" ]]
+}
+
+ipv6_loopback_available() {
+  [[ -f /proc/net/if_inet6 ]] || return 1
+  grep -Eq '^0+1[[:space:]]' /proc/net/if_inet6 2>/dev/null
+}
+
+# Xray 内部监听/绑定地址（IPv6 模式不加方括号）
+current_loopback_host() {
+  if [[ "${IP_MODE:-auto}" == "ipv6" ]]; then echo "::1"; else echo "127.0.0.1"; fi
+}
+
+# 用于 URL、proxy_pass、curl --resolve 和界面展示的回环地址（IPv6 加方括号）
+current_loopback_endpoint() {
+  if [[ "${IP_MODE:-auto}" == "ipv6" ]]; then echo "[::1]"; else echo "127.0.0.1"; fi
+}
+
+ip_mode_label() {
+  if [[ "${IP_MODE:-auto}" == "ipv6" ]]; then
+    echo "纯 IPv6（仅监听 IPv6，内部回环 [::1]）"
+  else
+    echo "自动（IPv4 优先，如支持 IPv6 则同时监听）"
+  fi
 }
 
 is_ipv4() { [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; }
@@ -582,15 +611,21 @@ nginx_reload_or_start() {
 
 # 申请证书前使用的 HTTP 引导配置：仅开放 ACME 校验目录，其余 301 跳转 HTTPS
 write_bootstrap_nginx_conf() {
-  local domain="$1" v6=""
-  if ipv6_enabled; then v6="listen [::]:80;"; fi
+  local domain="$1" listen80=""
+  if [[ "${IP_MODE:-auto}" == "ipv6" ]]; then
+    listen80="    listen [::]:80;"
+  else
+    listen80="    listen 80;"
+    if ipv6_enabled; then
+      listen80+=$'\n    listen [::]:80;'
+    fi
+  fi
   mkdir -p "$WEBROOT/.well-known/acme-challenge"
   chmod 755 "$WEBROOT" "$WEBROOT/.well-known" "$WEBROOT/.well-known/acme-challenge"
   cat > "$NGINX_CONF" <<EOF
 # 由 ${APP_NAME} 脚本管理，请勿手动修改
 server {
-    listen 80;
-    ${v6}
+${listen80}
     server_name ${domain};
 
     location ^~ /.well-known/acme-challenge/ {
@@ -614,16 +649,23 @@ EOF
 
 # 正式配置：443 终止 TLS，普通请求返回伪装站点，指定 WS 路径反代到本机 Xray
 write_full_nginx_conf() {
-  local domain="$1" ws_path="$2" internal_port="$3" v6_80="" v6_443=""
-  if ipv6_enabled; then
-    v6_80="listen [::]:80;"
-    v6_443="listen [::]:443 ssl http2;"
+  local domain="$1" ws_path="$2" internal_port="$3" listen80="" listen443="" upstream_host
+  if [[ "${IP_MODE:-auto}" == "ipv6" ]]; then
+    listen80="    listen [::]:80;"
+    listen443="    listen [::]:443 ssl http2;"
+  else
+    listen80="    listen 80;"
+    listen443="    listen 443 ssl http2;"
+    if ipv6_enabled; then
+      listen80+=$'\n    listen [::]:80;'
+      listen443+=$'\n    listen [::]:443 ssl http2;'
+    fi
   fi
+  upstream_host="$(current_loopback_endpoint)"
   cat > "$NGINX_CONF" <<EOF
 # 由 ${APP_NAME} 脚本管理，请勿手动修改
 server {
-    listen 80;
-    ${v6_80}
+${listen80}
     server_name ${domain};
 
     location ^~ /.well-known/acme-challenge/ {
@@ -638,8 +680,7 @@ server {
 }
 
 server {
-    listen 443 ssl http2;
-    ${v6_443}
+${listen443}
     server_name ${domain};
 
     ssl_certificate     ${FULLCHAIN};
@@ -658,7 +699,7 @@ server {
 
     # WebSocket 反向代理（VLESS + WS）
     location = ${ws_path} {
-        proxy_pass http://127.0.0.1:${internal_port};
+        proxy_pass http://${upstream_host}:${internal_port};
         proxy_http_version 1.1;
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection "upgrade";
@@ -891,6 +932,7 @@ restore_nginx_conf() {
 
 write_xray_config() {
   local uuid="$1" ws_path="$2" internal_port="$3" domain="$4"
+  local listen_host; listen_host="$(current_loopback_host)"
   mkdir -p "$BASE_DIR" "$XRAY_LOG_DIR"
   cat > "$CONFIG_FILE" <<EOF
 {
@@ -901,7 +943,7 @@ write_xray_config() {
   },
   "inbounds": [
     {
-      "listen": "127.0.0.1",
+      "listen": "${listen_host}",
       "port": ${internal_port},
       "protocol": "vless",
       "settings": {
@@ -935,6 +977,7 @@ EOF
 
 do_install() {
   local domain="${1:-}" email="${2:-}" ws_path="${3:-}" internal_port="${4:-10000}"
+  local ip_mode="${5:-${IP_MODE:-auto}}"
 
   domain="${domain,,}"
   domain="${domain#http://}"; domain="${domain#https://}"; domain="${domain%%/*}"
@@ -947,8 +990,20 @@ do_install() {
   email="${email:-admin@${domain}}"
   [[ "$email" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]] || die "邮箱格式无效: ${email}"
 
+  case "$ip_mode" in
+    auto) ;;
+    ipv6|6|pure-ipv6) ip_mode="ipv6" ;;
+    *) die "网络模式无效: ${ip_mode}（支持 auto / ipv6）" ;;
+  esac
+  if [[ "$ip_mode" == "ipv6" ]]; then
+    ipv6_enabled || die "纯 IPv6 模式需要系统启用 IPv6（/proc/net/if_inet6 不存在或 IPv6 已禁用）"
+    ipv6_loopback_available || die "未检测到 IPv6 回环地址 ::1，无法使用纯 IPv6 模式"
+  fi
+  IP_MODE="$ip_mode"
+
   info "开始安装 ${APP_NAME} v${VERSION}"
   info "域名: ${domain} | WS 路径: ${ws_path} | 内部端口: ${internal_port} | 邮箱: ${email}"
+  info "网络监听模式: $(ip_mode_label)"
 
   install_deps
   install_xray
@@ -1041,7 +1096,7 @@ do_install() {
     restore_nginx_conf
     die "Xray 服务未能保持运行，已回滚 Nginx 配置"
   fi
-  ok "Xray 服务已启动并设为开机自启（仅监听 127.0.0.1:${internal_port}）"
+  ok "Xray 服务已启动并设为开机自启（仅监听 $(current_loopback_endpoint):${internal_port}）"
 
   # 防火墙
   open_port 80
@@ -1056,15 +1111,17 @@ DOMAIN=${domain}
 EMAIL=${email}
 WS_PATH=${ws_path}
 INTERNAL_PORT=${internal_port}
+IP_MODE=${IP_MODE}
 UUID=${uuid}
 INSTALLED_AT=$(date '+%Y-%m-%d %H:%M:%S')
 EOF
   chmod 600 "$INFO_FILE"
 
   # 本机自检伪装页面
-  local code=""
+  local code="" resolve_addr
+  resolve_addr="$(current_loopback_endpoint)"
   if command -v curl >/dev/null 2>&1; then
-    code="$(curl -sk --max-time 8 --resolve "${domain}:443:127.0.0.1" -o /dev/null -w '%{http_code}' "https://${domain}/" 2>/dev/null || true)"
+    code="$(curl -sk --max-time 8 --resolve "${domain}:443:${resolve_addr}" -o /dev/null -w '%{http_code}' "https://${domain}/" 2>/dev/null || true)"
     if [[ "$code" == "200" ]]; then
       ok "HTTPS 伪装页面自检通过（HTTP ${code}）"
     else
@@ -1088,10 +1145,18 @@ print_info() {
     return 1
   fi
 
-  local domain email ws_path internal_port uuid at link
+  local domain email ws_path internal_port uuid at link ip_mode ip_label endpoint
   domain="$(get_info DOMAIN)"; email="$(get_info EMAIL)"
   ws_path="$(get_info WS_PATH)"; internal_port="$(get_info INTERNAL_PORT)"
   uuid="$(get_info UUID)"; at="$(get_info INSTALLED_AT)"
+  ip_mode="$(get_info IP_MODE 2>/dev/null || true)"; ip_mode="${ip_mode:-auto}"
+  if [[ "$ip_mode" == "ipv6" ]]; then
+    ip_label="纯 IPv6（仅监听 IPv6，内部回环 [::1]）"
+    endpoint="[::1]"
+  else
+    ip_label="自动（IPv4 优先，如支持 IPv6 则同时监听）"
+    endpoint="127.0.0.1"
+  fi
 
   local xray_text nginx_text cert_text="未找到证书"
   if is_active; then xray_text="${GREEN}运行中${NC}"; else xray_text="${RED}未运行${NC}"; fi
@@ -1113,8 +1178,9 @@ print_info() {
   echo -e "域名         : ${domain}"
   echo -e "安装时间     : ${at}"
   echo -e "证书状态     : ${cert_text}"
+  echo -e "网络模式     : ${ip_label}"
   echo -e "WS 路径      : ${ws_path}"
-  echo -e "内部端口     : 127.0.0.1:${internal_port}"
+  echo -e "内部端口     : ${endpoint}:${internal_port}"
   echo -e "UUID         : ${uuid}"
   echo -e "Email        : ${email}"
   echo
@@ -1278,10 +1344,13 @@ menu_install() {
   fi
 
   local def_domain def_email def_path def_port domain email ws_path internal_port
+  local def_ip_mode ip_mode mode_choice default_mode_choice ip_label endpoint
   def_domain="$(get_info DOMAIN 2>/dev/null || true)"
   def_email="$(get_info EMAIL 2>/dev/null || true)"
   def_path="$(get_info WS_PATH 2>/dev/null || true)"; [[ -n "$def_path" ]] || def_path="$(random_ws_path)"
   def_port="$(get_info INTERNAL_PORT 2>/dev/null || true)"; def_port="${def_port:-10000}"
+  def_ip_mode="$(get_info IP_MODE 2>/dev/null || true)"
+  if [[ "$def_ip_mode" != "ipv6" && "$def_ip_mode" != "auto" ]]; then def_ip_mode="auto"; fi
 
   # 域名
   while true; do
@@ -1316,24 +1385,61 @@ menu_install() {
 
   # 内部端口
   while true; do
-    read -rp "Xray 内部监听端口（仅 127.0.0.1）[回车默认 ${def_port}]: " internal_port || return 0
+    read -rp "Xray 内部监听端口（仅监听本机回环）[回车默认 ${def_port}]: " internal_port || return 0
     internal_port="${internal_port:-$def_port}"
     if [[ "$internal_port" =~ ^[0-9]+$ ]] && (( internal_port >= 1024 && internal_port <= 65535 )); then break; fi
     err "端口无效：需为 1024-65535 的数字"
   done
+
+  # 网络监听模式
+  default_mode_choice="1"
+  if [[ "$def_ip_mode" == "ipv6" ]]; then default_mode_choice="2"; fi
+  echo
+  echo "网络监听模式："
+  echo "  1) 自动（默认）：监听 IPv4，如系统支持 IPv6 则同时监听 IPv6"
+  echo "  2) 纯 IPv6：仅监听 IPv6，Xray 内部回环使用 ::1（适用于无 IPv4 的主机）"
+  while true; do
+    read -rp "请选择网络模式 [1/2，回车默认 ${default_mode_choice}]: " mode_choice || return 0
+    mode_choice="${mode_choice:-$default_mode_choice}"
+    case "$mode_choice" in
+      1|auto|ipv4) ip_mode="auto"; break ;;
+      2|ipv6|6)
+        if ! ipv6_enabled; then
+          err "系统未启用 IPv6，无法选择纯 IPv6 模式"
+          continue
+        fi
+        if ! ipv6_loopback_available; then
+          err "未检测到 IPv6 回环地址 ::1，无法选择纯 IPv6 模式"
+          continue
+        fi
+        ip_mode="ipv6"
+        break
+        ;;
+      *) err "无效选择，请输入 1 或 2" ;;
+    esac
+  done
+
+  if [[ "$ip_mode" == "ipv6" ]]; then
+    ip_label="纯 IPv6（仅监听 IPv6，内部回环 [::1]）"
+    endpoint="[::1]"
+  else
+    ip_label="自动（IPv4 优先，如支持 IPv6 则同时监听）"
+    endpoint="127.0.0.1"
+  fi
 
   echo
   echo "即将使用以下参数安装："
   echo "  域名         : ${domain}"
   echo "  证书邮箱     : ${email}"
   echo "  WS 路径      : ${ws_path}"
-  echo "  内部端口     : 127.0.0.1:${internal_port}"
+  echo "  网络模式     : ${ip_label}"
+  echo "  内部端口     : ${endpoint}:${internal_port}"
   echo "  对外端口     : 80 (ACME) / 443 (HTTPS + WSS)"
   echo "  伪装页面     : 默认静态站点（Nimbus Studio）"
   echo "  证书策略     : 已存在有效证书（剩余 >= ${CERT_MIN_DAYS} 天）时直接复用，不重复申请"
   confirm "确认安装？" y || { info "已取消"; return 0; }
 
-  if ! ( do_install "$domain" "$email" "$ws_path" "$internal_port" ); then
+  if ! ( do_install "$domain" "$email" "$ws_path" "$internal_port" "$ip_mode" ); then
     err "安装失败，请根据上方提示排查（安装日志：${LOG_FILE}）"
   fi
 }
@@ -1407,7 +1513,7 @@ main_menu() {
 
 # ---------- 入口 ----------
 main() {
-  local cmd="menu" cli_domain="" cli_email="" cli_path="" cli_port="" yes="n"
+  local cmd="menu" cli_domain="" cli_email="" cli_path="" cli_port="" cli_ip_mode="" yes="n"
   while [[ $# -gt 0 ]]; do
     case "$1" in
       -h|--help) usage; exit 0 ;;
@@ -1415,6 +1521,8 @@ main() {
       -e) shift; cli_email="${1:-}"; [[ -n "$cli_email" ]] || die "-e 需要参数" ;;
       -p) shift; cli_path="${1:-}"; [[ -n "$cli_path" ]] || die "-p 需要参数" ;;
       -i) shift; cli_port="${1:-}"; [[ -n "$cli_port" ]] || die "-i 需要参数" ;;
+      -6|--ipv6) cli_ip_mode="ipv6" ;;
+      --auto) cli_ip_mode="auto" ;;
       -y) yes="y" ;;
       install|status|uninstall|menu) cmd="$1" ;;
       *) die "未知参数: $1（使用 -h 查看帮助）" ;;
@@ -1433,7 +1541,9 @@ main() {
       [[ -n "$cli_path" ]] || cli_path="$(get_info WS_PATH 2>/dev/null || true)"
       [[ -n "$cli_port" ]] || cli_port="$(get_info INTERNAL_PORT 2>/dev/null || true)"
       [[ -n "$cli_port" ]] || cli_port="10000"
-      do_install "$cli_domain" "$cli_email" "$cli_path" "$cli_port"
+      [[ -n "$cli_ip_mode" ]] || cli_ip_mode="$(get_info IP_MODE 2>/dev/null || true)"
+      [[ -n "$cli_ip_mode" ]] || cli_ip_mode="${IP_MODE:-auto}"
+      do_install "$cli_domain" "$cli_email" "$cli_path" "$cli_port" "$cli_ip_mode"
       ;;
     status)
       print_info || exit 1

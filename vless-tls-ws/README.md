@@ -1,11 +1,15 @@
 # VLESS + TLS + WebSocket 一键安装脚本
 
-适用于 Linux（systemd）的 **VLESS + TLS + WebSocket** 一键安装、管理与卸载脚本。使用 **Nginx** 在 443 端口终止 TLS 并提供默认伪装网站，将指定 WebSocket 路径反向代理到仅监听本机的 **Xray-core**，证书由 **acme.sh** 自动申请与续期。
+适用于 Linux（systemd）的 **VLESS + TLS + WebSocket** 一键安装、管理与卸载脚本。使用 **Nginx** 在 443 端口终止 TLS 并提供默认伪装网站，将指定 WebSocket 路径反向代理到仅监听本机的 **Xray-core**，证书由 **acme.sh** 自动申请与续期。支持普通 IPv4/IPv6 双栈以及**纯 IPv6 主机**。
 
 ## 特性
 
 - 一键安装：自动安装依赖（Nginx / curl / openssl / unzip）并下载 Xray-core（GitHub 直连 + 多个加速源自动回退）
-- 交互式输入：域名、证书邮箱、WebSocket 路径、Xray 内部端口，直接回车使用默认值
+- 交互式输入：域名、证书邮箱、WebSocket 路径、Xray 内部端口、**网络监听模式（自动 / 纯 IPv6）**，直接回车使用默认值
+- 纯 IPv6 模式：
+  - Nginx 仅生成 `listen [::]:80` 与 `listen [::]:443 ssl http2`，不再监听 IPv4
+  - Xray 仅监听 IPv6 回环 `::1`，Nginx 通过 `http://[::1]:内部端口` 反向代理
+  - 适用于没有 IPv4 地址或禁用了 IPv4 监听的主机
 - 自动申请 SSL 证书：使用 acme.sh 的 HTTP-01（webroot）方式向 Let's Encrypt 申请，配置自动续期
 - **防止重复申请触发限流**：
   - 若本地已部署证书覆盖该域名、与私钥匹配且剩余有效期不少于 `CERT_MIN_DAYS` 天（默认 7 天），直接复用并完全跳过 acme.sh
@@ -21,12 +25,12 @@
 ```
 客户端 --TLS(443, SNI=域名)--> Nginx
                                  ├── 普通 HTTPS 请求 -> 伪装静态页面 (/var/www/vless-tls-ws/site)
-                                 └── 指定 WS 路径    -> 反向代理 http://127.0.0.1:内部端口 -> Xray (VLESS)
+                                 └── 指定 WS 路径    -> 反向代理 http://127.0.0.1:内部端口（纯 IPv6 为 http://[::1]:内部端口） -> Xray (VLESS)
 acme.sh --HTTP-01(80)--> Nginx /.well-known/acme-challenge/ -> 申请/续期证书
 ```
 
 - 对外仅开放 80（ACME 校验 + 跳转 HTTPS）与 443（TLS）
-- Xray 仅监听 `127.0.0.1` 的内部端口，不直接对外暴露
+- Xray 仅监听本机回环（`127.0.0.1` 或纯 IPv6 模式下的 `::1`）的内部端口，不直接对外暴露
 
 ## 一键运行
 
@@ -54,7 +58,7 @@ sudo bash install-vless-tls-ws.sh
 执行后进入交互式菜单：
 
 ```
-================ VLESS-TLS-WS 管理菜单 (v1.0.0) ================
+================ VLESS-TLS-WS 管理菜单 (v1.1.0) ================
 服务状态: 未安装
   1) 安装 / 重新配置 (VLESS + TLS + WebSocket)
   2) 查看状态与客户端链接
@@ -71,7 +75,8 @@ sudo bash install-vless-tls-ws.sh
 | 服务器域名 | 需已解析到本机，如 `vpn.example.com` | 无（再次配置时为原域名） |
 | 证书申请邮箱 | 用于 Let's Encrypt 通知 | `admin@域名` |
 | WebSocket 路径 | 以 `/` 开头，仅允许字母、数字、`. _ ~ / -` | 随机 `/ws-xxxxxxxx` |
-| Xray 内部端口 | 仅监听 `127.0.0.1`，范围 1024-65535 | `10000`（被占用时自动换空闲端口） |
+| Xray 内部端口 | 仅监听本机回环，范围 1024-65535 | `10000`（被占用时自动换空闲端口） |
+| 网络监听模式 | `1` 自动（IPv4，如支持 IPv6 则同时监听）；`2` 纯 IPv6（Nginx 只监听 IPv6，Xray 内部回环使用 `::1`） | 根据当前配置；首次为 `1` |
 
 确认后脚本会自动完成：安装依赖 → 写入 Nginx HTTP 引导配置 → 复用或申请证书 → 写入正式 HTTPS 配置与伪装页面 → 启动 Xray → 放行防火墙 → 输出分享链接。
 
@@ -84,6 +89,12 @@ sudo bash install-vless-tls-ws.sh install -d vpn.example.com
 # 完整指定参数
 sudo bash install-vless-tls-ws.sh install \
   -d vpn.example.com -e you@example.com -p /ws-mysecret -i 10000
+
+# 纯 IPv6 主机安装
+sudo bash install-vless-tls-ws.sh install -d vpn.example.com -6
+
+# 从纯 IPv6 模式切换回自动模式（重新生成对应 Nginx/Xray 配置）
+sudo bash install-vless-tls-ws.sh install -d vpn.example.com --auto
 
 # 查看运行状态、证书与客户端分享链接
 sudo bash install-vless-tls-ws.sh status
@@ -105,6 +116,22 @@ bash install-vless-tls-ws.sh -h
 | `CERT_MIN_DAYS` | `7` | 已有证书剩余有效期不少于该天数时直接复用，不重新申请 |
 | `ACME_SERVER` | `letsencrypt` | acme.sh 的 CA 参数，例如 `letsencrypt`、`zerossl` |
 | `XRAY_MIRROR` | 空 | Xray 下载镜像前缀，例如 `https://ghfast.top/` |
+| `IP_MODE` | `auto` | 网络监听模式：`auto` 自动，`ipv6` 纯 IPv6；命令行可用 `-6` / `--auto` 覆盖 |
+
+## 纯 IPv6 模式说明
+
+适用于只有 IPv6 网络（或无 IPv4 公网地址）的服务器：
+
+- 交互式安装时在“网络监听模式”选择 `2) 纯 IPv6`，或命令行使用 `-6` / `--ipv6`
+- 脚本会生成：
+  - Nginx：仅 `listen [::]:80;` 与 `listen [::]:443 ssl http2;`
+  - Nginx 反向代理：`proxy_pass http://[::1]:内部端口;`
+  - Xray 入站：`"listen": "::1"`
+- 要求：
+  - 域名存在 **AAAA 记录**并指向本机 IPv6 地址；不支持直接使用 IPv6 字面量作为访问地址
+  - 系统已启用 IPv6 且存在 `::1` 回环地址（脚本会自动检查）
+  - 云安全组 / 防火墙需放行 IPv6 的 TCP 80、443；安装依赖、下载 Xray、访问 CA 的外网链路也需具备 IPv6 连通性
+- 安装信息文件会记录 `IP_MODE=ipv6`，后续重新配置默认沿用该模式；交互式选择 `1` 或执行 `--auto` 可切回自动模式
 
 ## 证书复用与防限流说明
 
@@ -152,7 +179,7 @@ tail -f /var/log/vless-tls-ws/error.log  # Xray 错误日志
 | 路径 | 说明 |
 | --- | --- |
 | `/etc/vless-tls-ws/xray.json` | Xray 配置（权限 600） |
-| `/etc/vless-tls-ws/vless-tls-ws.info` | 安装信息（域名、路径、UUID 等） |
+| `/etc/vless-tls-ws/vless-tls-ws.info` | 安装信息（域名、路径、网络模式、UUID 等） |
 | `/etc/vless-tls-ws/certs/` | 部署的证书与私钥 |
 | `/etc/vless-tls-ws/backups/` | 重新配置时的旧配置备份 |
 | `/etc/nginx/conf.d/vless-tls-ws.conf` | Nginx 站点配置 |
@@ -183,7 +210,8 @@ rm -rf ~/.acme.sh/<你的域名> ~/.acme.sh/<你的域名>_ecc
 
 ## 注意事项与排查
 
-- **域名解析**：安装前请确认域名的 A/AAAA 记录已指向本机公网 IP；DNS 未生效时证书申请会失败。
+- **域名解析**：安装前请确认域名的 A/AAAA 记录已指向本机公网 IP；纯 IPv6 模式必须配置 AAAA 记录；DNS 未生效时证书申请会失败。
+- **纯 IPv6 无法选择模式**：脚本会检查 `/proc/net/if_inet6` 和 `::1` 回环地址；若提示未启用 IPv6，请检查系统内核参数与网卡 IPv6 配置。
 - **80/443 被占用**：若 80/443 被其他非 Nginx 程序占用，脚本会中止；若已被其他 Xray（如 `xray.service`）监听 443，也会中止，避免冲突。
 - **已有 Nginx 站点**：脚本通过 `server_name` 与 SNI 区分站点，不影响其他域名的 Nginx 配置。
 - **与 VLESS-REALITY 共存**：两个方案都会使用 Xray 二进制，但服务名与配置相互独立；443 端口同一时间只能由一个服务监听，安装前需停止另一个方案中占用 443 的服务。
