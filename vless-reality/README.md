@@ -1,0 +1,121 @@
+# VLESS + REALITY 一键安装脚本
+
+适用于 Linux（systemd）的 Xray-core **VLESS + REALITY**（TCP + XTLS-Vision）一键安装、管理与卸载脚本，无需手动配置，安装完成后直接输出可导入客户端的 `vless://` 分享链接。
+
+## 特性
+
+- 一键安装：自动安装依赖与 Xray-core，生成 UUID / x25519 密钥 / ShortId，写入并校验配置
+- 交互式菜单：安装/重新配置、查看配置与链接、服务管理、卸载
+- 自动注册 systemd 服务并设置开机自启
+- 自动放行 ufw / firewalld 端口
+- 完整卸载：停止禁用服务、清理二进制与配置、移除防火墙规则
+- 纯 bash + curl/openssl，无其他额外依赖
+
+## 一键下载与安装
+
+> 需要 root 权限，且系统使用 systemd。
+
+### 方式一：curl 一键运行（推荐）
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/dalaolala/person/main/vless-reality/install-vless-reality.sh)
+```
+
+### 方式二：下载后运行
+
+```bash
+curl -fsSL -o install-vless-reality.sh \
+  https://raw.githubusercontent.com/dalaolala/person/main/vless-reality/install-vless-reality.sh
+chmod +x install-vless-reality.sh
+sudo bash install-vless-reality.sh
+```
+
+### 方式三：wget
+
+```bash
+wget -qO install-vless-reality.sh \
+  https://raw.githubusercontent.com/dalaolala/person/main/vless-reality/install-vless-reality.sh
+sudo bash install-vless-reality.sh
+```
+
+执行后进入交互式菜单：
+
+```
+================ VLESS-REALITY 管理菜单 ================
+  1) 安装 / 重新配置 (VLESS + REALITY)
+  2) 查看配置与客户端链接
+  3) 服务管理 (启动/停止/重启/日志)
+  4) 卸载
+  0) 退出
+```
+
+选择 `1`，按提示输入端口与伪装域名（直接回车使用默认值）并确认即可。
+
+## 非交互用法
+
+```bash
+# 使用默认参数安装（端口 443，SNI www.microsoft.com）
+sudo bash install-vless-reality.sh install
+
+# 自定义端口与 SNI
+sudo bash install-vless-reality.sh install -p 8443 -s www.apple.com
+
+# 查看运行状态与客户端分享链接
+sudo bash install-vless-reality.sh status
+
+# 卸载（交互确认）
+sudo bash install-vless-reality.sh uninstall
+
+# 卸载（跳过确认）
+sudo bash install-vless-reality.sh uninstall -y
+
+# 查看帮助
+bash install-vless-reality.sh -h
+```
+
+## 安装完成后
+
+脚本会输出服务器地址、端口、UUID、SNI、PublicKey、ShortId 以及完整分享链接，例如：
+
+```
+vless://<UUID>@<IP>:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=<PUBLIC_KEY>&sid=<SHORT_ID>&spx=%2F&type=tcp&headerType=none#VLESS-Reality
+```
+
+将该链接导入 v2rayN / NekoBox / v2rayNG / Sing-box 等支持 REALITY 的客户端即可使用，客户端参数需与输出保持一致：
+
+| 参数 | 值 |
+| --- | --- |
+| 协议 | VLESS |
+| 传输 | TCP |
+| 加密 | none |
+| 流控 Flow | xtls-rprx-vision |
+| 安全 | reality |
+| SNI | 安装时指定的域名（默认 `www.microsoft.com`） |
+| 指纹 fp | chrome |
+| PublicKey (pbk) | 脚本输出值 |
+| ShortId (sid) | 脚本输出值 |
+
+## 常用命令
+
+```bash
+systemctl status xray      # 查看服务状态
+systemctl restart xray     # 重启服务
+journalctl -u xray -f      # 实时查看日志
+```
+
+配置文件：`/usr/local/etc/xray/config.json`
+安装信息：`/usr/local/etc/xray/vless-reality.info`
+
+## 注意事项
+
+- 云服务器需在安全组 / 控制台防火墙中放行对应 TCP 端口。
+- 443 端口如被 Nginx/Caddy 等占用，请先停止占用进程或改用其他端口（如 8443）。
+- 重新安装会生成新的 UUID 与密钥并覆盖原配置，旧客户端链接将失效（原配置会自动备份为 `config.json.bak.*`）。
+- 卸载会删除 Xray 二进制、配置与备份文件，操作不可恢复。
+
+## 文件说明
+
+| 文件 | 说明 |
+| --- | --- |
+| `install-vless-reality.sh` | 安装 / 管理 / 卸载脚本 |
+| `README.md` | 使用说明 |
