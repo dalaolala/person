@@ -11,6 +11,7 @@
 set -euo pipefail
 
 APP_NAME="VLESS-REALITY"
+VERSION="1.3.0"
 PORT="443"
 SNI="www.microsoft.com"
 CONFIG_DIR="/usr/local/etc/xray"
@@ -152,6 +153,18 @@ download_xray_zip() {
 }
 
 ensure_xray_unit() {
+  # 清理其它位置/残留的 xray unit 与 drop-in（官方脚本的 unit 为 User=nobody，无法读取 600 权限的配置）
+  systemctl disable "$SERVICE" >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/multi-user.target.wants/xray.service 2>/dev/null || true
+  local u
+  for u in /etc/systemd/system/xray.service /etc/systemd/system/xray.service.d \
+           /lib/systemd/system/xray.service /lib/systemd/system/xray.service.d \
+           /usr/lib/systemd/system/xray.service /usr/lib/systemd/system/xray.service.d \
+           /usr/local/lib/systemd/system/xray.service; do
+    if [[ -e "$u" ]]; then rm -rf "$u" 2>/dev/null || true; fi
+  done
+
+  mkdir -p /etc/systemd/system
   cat > "$XRAY_UNIT" <<EOF
 [Unit]
 Description=Xray Service (VLESS + REALITY)
@@ -174,6 +187,7 @@ WantedBy=multi-user.target
 EOF
   chmod 644 "$XRAY_UNIT"
   systemctl daemon-reload
+  systemctl reset-failed "$SERVICE" >/dev/null 2>&1 || true
 }
 
 install_xray() {
@@ -340,6 +354,8 @@ EOF
   systemctl restart "$SERVICE"
   sleep 1
   if ! is_active; then
+    err "生效的 unit 文件: $(systemctl show -p FragmentPath --value "$SERVICE" 2>/dev/null || true)"
+    err "unit 运行用户: $(systemctl show -p User --value "$SERVICE" 2>/dev/null || true)"
     journalctl -u "$SERVICE" -n 20 --no-pager || true
     die "Xray 启动失败"
   fi
@@ -432,6 +448,8 @@ do_uninstall() {
 
   info "清理 Xray-core 与配置文件..."
   rm -f "$XRAY_BIN" /usr/bin/xray "$XRAY_UNIT" 2>/dev/null || true
+  rm -f /lib/systemd/system/xray.service /usr/lib/systemd/system/xray.service /usr/local/lib/systemd/system/xray.service 2>/dev/null || true
+  rm -rf /etc/systemd/system/xray.service.d /lib/systemd/system/xray.service.d /usr/lib/systemd/system/xray.service.d 2>/dev/null || true
   rm -rf "$CONFIG_DIR" "$XRAY_SHARE_DIR" /var/log/xray /etc/xray 2>/dev/null || true
   rm -f "$LOG_FILE" 2>/dev/null || true
   systemctl daemon-reload 2>/dev/null || true
@@ -506,7 +524,7 @@ menu_install() {
 main_menu() {
   while true; do
     echo
-    echo -e "${BOLD}================ ${APP_NAME} 管理菜单 ================${NC}"
+    echo -e "${BOLD}================ ${APP_NAME} 管理菜单 (v${VERSION}) ================${NC}"
     if has_info; then
       echo -e "服务状态: $(is_active && echo -e "${GREEN}运行中${NC}" || echo -e "${RED}未运行${NC}") | 端口: $(get_info PORT) | SNI: $(get_info SNI)"
     elif xray_exists; then

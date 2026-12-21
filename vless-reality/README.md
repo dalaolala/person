@@ -38,6 +38,12 @@ wget -qO install-vless-reality.sh \
 sudo bash install-vless-reality.sh
 ```
 
+> 提示：`raw.githubusercontent.com` 有 CDN 缓存，若执行后拿到的仍是旧版脚本（菜单标题不带版本号），可在链接后加时间戳绕过缓存：
+>
+> ```bash
+> bash <(curl -fsSL "https://raw.githubusercontent.com/dalaolala/person/main/vless-reality/install-vless-reality.sh?t=$(date +%s)")
+> ```
+
 执行后进入交互式菜单：
 
 ```
@@ -126,6 +132,17 @@ install -m 755 /tmp/xray-pkg/xray /usr/local/bin/xray
 ```
 
 下载日志查看：`tail -n 50 /var/log/vless-reality-install.log`
+
+## 常见问题
+
+### 启动失败：open /usr/local/etc/xray/config.json: permission denied
+
+旧版/官方安装方式创建的 systemd 服务以 `nobody` 用户运行，而配置文件权限为 `600`（仅 root 可读），导致服务无法读取配置。
+重新执行最新版脚本的「安装 / 重新配置」即可自动修复：脚本会清理其它位置的旧 xray unit，并重新写入以 `root` 运行的服务文件后重启。
+
+### 执行后输出和文档不一致 / 仍是旧版行为
+
+说明拿到的是 CDN 缓存的旧脚本，请使用上面的带 `?t=$(date +%s)` 的命令重新下载执行。菜单标题会显示脚本版本号（如 `v1.3.0`）。
 
 ## 注意事项
 
