@@ -5,6 +5,7 @@
 ## 特性
 
 - 一键安装：自动安装依赖并下载安装 Xray-core（支持多下载源自动回退），生成 UUID / x25519 密钥 / ShortId，写入并校验配置
+- IPv4 / IPv6 双栈支持：自动检测对外连接地址（纯 IPv6 主机或 IPv4 走 WARP 时自动使用本机全局 IPv6），生成符合规范的 IPv6 分享链接
 - 交互式菜单：安装/重新配置、查看配置与链接、服务管理、卸载
 - 自动注册 systemd 服务并设置开机自启
 - 自动放行 ufw / firewalld 端口
@@ -65,6 +66,9 @@ sudo bash install-vless-reality.sh install
 
 # 自定义端口与 SNI
 sudo bash install-vless-reality.sh install -p 8443 -s www.apple.com
+
+# 手动指定对外连接地址（IPv4 / IPv6 / 域名均可，IPv6 无需写方括号）
+sudo bash install-vless-reality.sh install -p 34444 -a 2a0f:1cc5:401:64::a
 
 # 查看运行状态与客户端分享链接
 sudo bash install-vless-reality.sh status
@@ -139,6 +143,14 @@ install -m 755 /tmp/xray-pkg/xray /usr/local/bin/xray
 
 旧版/官方安装方式创建的 systemd 服务以 `nobody` 用户运行，而配置文件权限为 `600`（仅 root 可读），导致服务无法读取配置。
 重新执行最新版脚本的「安装 / 重新配置」即可自动修复：脚本会清理其它位置的旧 xray unit，并重新写入以 `root` 运行的服务文件后重启。
+
+### 服务器只有 IPv6 / 默认出口走了 WARP，链接里的地址不对
+
+- 脚本会优先使用本机网卡上的公网 IPv4，其次使用本机全局 IPv6（自动忽略 `lo`、`warp`、`docker`、`tun` 等虚拟接口的地址）；仅当本机只有内网 IPv4（NAT 云主机）时才通过外部接口查询公网 IPv4。
+- xray 默认监听 `::`（双栈，同时接受 IPv4 与 IPv6 连接），`bindv6only=1` 的系统会自动同时监听 `0.0.0.0` 与 `::`。
+- 安装时会显示检测到的地址并允许直接回车确认或手动输入；也可用 `-a` 参数指定：`install -p 34444 -a 2a0f:1cc5:401:64::a`。
+- 分享链接中的 IPv6 地址会自动加方括号，例如 `vless://uuid@[2a0f:1cc5:401:64::a]:34444?...`，可直接导入客户端。
+- 若需修改已安装配置的地址，重新执行「安装 / 重新配置」或在提示处填写地址即可。
 
 ### 执行后输出和文档不一致 / 仍是旧版行为
 

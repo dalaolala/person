@@ -11,7 +11,7 @@
 set -euo pipefail
 
 APP_NAME="VLESS-REALITY"
-VERSION="1.3.0"
+VERSION="1.4.0"
 PORT="443"
 SNI="www.microsoft.com"
 CONFIG_DIR="/usr/local/etc/xray"
@@ -38,7 +38,7 @@ ${APP_NAME} 管理脚本
 
 用法:
   bash $0                          交互式菜单（推荐）
-  bash $0 install [-p 端口] [-s 伪装域名]
+  bash $0 install [-p 端口] [-s 伪装域名] [-a 对外地址]
   bash $0 status                   查看运行状态与客户端链接
   bash $0 uninstall                卸载（非交互，需加 -y 确认）
   bash $0 -h                       显示帮助
@@ -46,6 +46,7 @@ ${APP_NAME} 管理脚本
 参数:
   -p  监听端口，默认 443（推荐 443）
   -s  REALITY 伪装目标域名(SNI)，默认 www.microsoft.com
+  -a  对外连接地址(IPv4/IPv6/域名)，默认自动检测（优先本机公网地址，纯 IPv6 主机使用 IPv6）
   -y  卸载时跳过确认
 EOF
 }
@@ -81,13 +82,93 @@ xray_bin() {
   if [[ -x "$XRAY_BIN" ]]; then echo "$XRAY_BIN"; else command -v xray || true; fi
 }
 
-get_public_ip() {
-  local ip=""
+# 判断接口是否为虚拟/隧道接口（warp、tunnel、docker 等，其地址不能作为客户端直连地址）
+bad_iface() {
+  case "$1" in
+    lo|lo:*|warp*|wg*|tun*|tap*|utun*|docker*|br-*|veth*|virbr*|tailscale*|zt*|cni*|flannel*|kube*)
+      return 0 ;;
+  esac
+  return 1
+}
+
+is_private_ipv4() {
+  local ip="$1" a b c d
+  IFS=. read -r a b c d <<< "$ip" || return 1
+  [[ "$a" =~ ^[0-9]+$ && "$b" =~ ^[0-9]+$ && "$c" =~ ^[0-9]+$ && "$d" =~ ^[0-9]+$ ]] || return 1
+  (( a == 0 || a == 10 || a == 127 )) && return 0
+  (( a == 169 && b == 254 )) && return 0
+  (( a == 172 && b >= 16 && b <= 31 )) && return 0
+  (( a == 192 && b == 168 )) && return 0
+  (( a == 100 && b >= 64 && b <= 127 )) && return 0
+  (( a >= 224 )) && return 0
+  return 1
+}
+
+# 本机网卡上的公网 IPv4（忽略内网/保留地址与隧道接口）
+local_public_ipv4() {
+  command -v ip >/dev/null 2>&1 || return 1
+  local out _num iface _fam cidr ip
+  out="$(ip -4 -o addr show scope global 2>/dev/null || true)"
+  [[ -n "$out" ]] || return 1
+  while read -r _num iface _fam cidr _rest; do
+    ip="${cidr%%/*}"
+    bad_iface "$iface" && continue
+    is_private_ipv4 "$ip" && continue
+    echo "$ip"
+    return 0
+  done <<< "$out"
+  return 1
+}
+
+# 本机网卡上的全局 IPv6（忽略链路本地/ULA 与隧道接口，优先非临时地址）
+local_global_ipv6() {
+  command -v ip >/dev/null 2>&1 || return 1
+  local out _num iface _fam cidr rest ip stable="" fallback=""
+  out="$(ip -6 -o addr show scope global 2>/dev/null || true)"
+  [[ -n "$out" ]] || return 1
+  while read -r _num iface _fam cidr _scope rest; do
+    ip="${cidr%%/*}"
+    bad_iface "$iface" && continue
+    case "$ip" in fe80*|fc*|fd*|::1) continue ;; esac
+    if [[ "${cidr} ${rest}" == *temporary* ]]; then
+      [[ -z "$fallback" ]] && fallback="$ip"
+    else
+      [[ -z "$stable" ]] && stable="$ip"
+    fi
+  done <<< "$out"
+  if [[ -n "$stable" ]]; then echo "$stable"; return 0; fi
+  if [[ -n "$fallback" ]]; then echo "$fallback"; return 0; fi
+  return 1
+}
+
+ipv6_available() {
+  [[ -f /proc/net/if_inet6 ]] || return 1
+  local d
+  d="$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 0)"
+  [[ "$d" != "1" ]]
+}
+
+# 检测对外可连接的服务器地址：
+# 1) 本机网卡公网 IPv4；2) 本机网卡全局 IPv6（纯 IPv6 / IPv4 走 WARP 等场景）；
+# 3) 本机为内网 IPv4（NAT 云主机）时回退外部查询 IPv4，再查 IPv6
+detect_server_ip() {
+  local ip url
+  ip="$(local_public_ipv4 || true)"
+  if [[ -n "$ip" ]]; then echo "$ip"; return 0; fi
+
+  ip="$(local_global_ipv6 || true)"
+  if [[ -n "$ip" ]]; then echo "$ip"; return 0; fi
+
+  command -v curl >/dev/null 2>&1 || { echo ""; return 0; }
   for url in "https://api.ipify.org" "https://ifconfig.me/ip" "https://ip.sb/ip"; do
-    ip="$(curl -s4 --max-time 5 "$url" 2>/dev/null | tr -d '[:space:]' || true)"
-    if [[ "$ip" =~ ^[0-9.]+$ ]]; then echo "$ip"; return; fi
+    ip="$(curl -4 -s --max-time 5 "$url" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ "$ip" =~ ^[0-9.]+$ ]] && ! is_private_ipv4 "$ip"; then echo "$ip"; return 0; fi
   done
-  echo "YOUR_SERVER_IP"
+  for url in "https://api6.ipify.org" "https://ifconfig.co/ip" "https://ip.sb/ip"; do
+    ip="$(curl -6 -s --max-time 5 "$url" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ "$ip" == *:* && "$ip" =~ ^[0-9a-fA-F:]+$ ]]; then echo "$ip"; return 0; fi
+  done
+  echo ""
 }
 
 # ---------- 依赖 & Xray 安装 ----------
@@ -268,8 +349,58 @@ close_port() {
 }
 
 # ---------- 安装/重装 ----------
+# 生成 inbound JSON：IPv6 可用时默认监听 "::"（Go 下为双栈，同时接受 IPv4/IPv6）；
+# 若系统 net.ipv6.bindv6only=1，则同时监听 0.0.0.0 与 ::
+build_inbounds_json() {
+  local p="$1" uuid="$2" s="$3" priv="$4" sid="$5"
+  local -a addrs=()
+  if ipv6_available; then
+    if [[ "$(cat /proc/sys/net/ipv6/bindv6only 2>/dev/null || echo 0)" == "1" ]]; then
+      addrs=("0.0.0.0" "::")
+    else
+      addrs=("::")
+    fi
+  else
+    addrs=("0.0.0.0")
+  fi
+  local first=1 idx=0 a
+  for a in "${addrs[@]}"; do
+    idx=$((idx + 1))
+    if [[ "$first" -eq 1 ]]; then first=0; else printf ',\n'; fi
+    cat <<EOF
+    {
+      "listen": "${a}",
+      "port": ${p},
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          { "id": "${uuid}", "flow": "xtls-rprx-vision", "email": "user${idx}@reality" }
+        ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "reality",
+        "realitySettings": {
+          "show": false,
+          "dest": "${s}:443",
+          "xver": 0,
+          "serverNames": [ "${s}" ],
+          "privateKey": "${priv}",
+          "shortIds": [ "${sid}" ]
+        }
+      },
+      "sniffing": {
+        "enabled": true,
+        "destOverride": [ "http", "tls", "quic" ]
+      }
+    }
+EOF
+  done
+}
+
 do_install() {
-  local p="$1" s="$2"
+  local p="$1" s="$2" addr="${3:-}"
   [[ "$p" =~ ^[0-9]+$ ]] && (( p >= 1 && p <= 65535 )) || die "端口无效: $p"
   [[ -n "$s" ]] || die "SNI 不能为空"
 
@@ -303,37 +434,14 @@ do_install() {
     warn "原配置已备份到 $bak"
   fi
 
+  local inbounds_json
+  inbounds_json="$(build_inbounds_json "$p" "$uuid" "$s" "$priv" "$sid")"
+
   cat > "$CONFIG_FILE" <<EOF
 {
   "log": { "loglevel": "warning" },
   "inbounds": [
-    {
-      "listen": "0.0.0.0",
-      "port": ${p},
-      "protocol": "vless",
-      "settings": {
-        "clients": [
-          { "id": "${uuid}", "flow": "xtls-rprx-vision", "email": "user@reality" }
-        ],
-        "decryption": "none"
-      },
-      "streamSettings": {
-        "network": "tcp",
-        "security": "reality",
-        "realitySettings": {
-          "show": false,
-          "dest": "${s}:443",
-          "xver": 0,
-          "serverNames": [ "${s}" ],
-          "privateKey": "${priv}",
-          "shortIds": [ "${sid}" ]
-        }
-      },
-      "sniffing": {
-        "enabled": true,
-        "destOverride": [ "http", "tls", "quic" ]
-      }
-    }
+${inbounds_json}
   ],
   "outbounds": [
     { "protocol": "freedom", "tag": "direct" },
@@ -366,8 +474,20 @@ EOF
     warn "检测到 iptables DROP 策略，如无法连接请手动放行 ${p}/tcp"
   fi
 
-  local ip
-  ip="$(get_public_ip)"
+  local ip="${addr:-}"
+  if [[ -z "$ip" ]]; then
+    info "检测服务器地址..."
+    ip="$(detect_server_ip)"
+  fi
+  if [[ -z "$ip" ]]; then
+    warn "未能自动检测服务器地址，请稍后编辑 ${INFO_FILE} 中的 IP=（或重新配置时指定地址）"
+    ip="YOUR_SERVER_IP"
+  fi
+  if [[ "$ip" == *:* ]]; then
+    ok "服务器地址: ${ip} (IPv6)"
+  else
+    ok "服务器地址: ${ip}"
+  fi
   cat > "$INFO_FILE" <<EOF
 PORT=${p}
 SNI=${s}
@@ -384,8 +504,10 @@ EOF
 }
 
 build_link() {
-  local uuid="$1" ip="$2" p="$3" s="$4" pub="$5" sid="$6"
-  echo "vless://${uuid}@${ip}:${p}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${s}&fp=chrome&pbk=${pub}&sid=${sid}&spx=%2F&type=tcp&headerType=none#VLESS-Reality"
+  local uuid="$1" ip="$2" p="$3" s="$4" pub="$5" sid="$6" host="$2"
+  # IPv6 地址在链接中必须用方括号包裹
+  if [[ "$ip" == *:* && "$ip" != \[* ]]; then host="[${ip}]"; fi
+  echo "vless://${uuid}@${host}:${p}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${s}&fp=chrome&pbk=${pub}&sid=${sid}&spx=%2F&type=tcp&headerType=none#VLESS-Reality"
 }
 
 print_info() {
@@ -405,7 +527,11 @@ print_info() {
   echo -e "${GREEN}==================== ${APP_NAME} 信息 ====================${NC}"
   echo -e "服务状态   : ${status_text}"
   echo -e "安装时间   : ${at}"
-  echo -e "服务器地址 : ${ip}"
+  if [[ "$ip" == *:* ]]; then
+    echo -e "服务器地址 : ${ip} (IPv6)"
+  else
+    echo -e "服务器地址 : ${ip}"
+  fi
   echo -e "端口       : ${p}"
   echo -e "UUID       : ${uuid}"
   echo -e "SNI        : ${s}"
@@ -499,7 +625,7 @@ menu_install() {
     confirm "是否继续？" n || { info "已取消"; return 0; }
   fi
 
-  local def_port def_sni p s
+  local def_port def_sni def_ip p s addr
   def_port="$(get_info PORT 2>/dev/null || true)"; def_port="${def_port:-443}"
   def_sni="$(get_info SNI 2>/dev/null || true)"; def_sni="${def_sni:-www.microsoft.com}"
 
@@ -511,13 +637,27 @@ menu_install() {
   s="${s:-$def_sni}"
   [[ -n "$s" ]] || { err "SNI 不能为空"; return 1; }
 
+  info "检测本机对外地址..."
+  def_ip="$(detect_server_ip || true)"
+  if [[ -z "$def_ip" ]]; then
+    def_ip="$(get_info IP 2>/dev/null || true)"
+    def_ip="${def_ip:-YOUR_SERVER_IP}"
+  fi
+  if [[ "$def_ip" == *:* ]]; then
+    info "检测到 IPv6 地址: ${def_ip}"
+  fi
+  read -rp "对外连接地址(IP/域名，IPv6 直接填，无需方括号) [回车默认 ${def_ip}]: " addr || return 0
+  addr="${addr:-$def_ip}"
+  addr="${addr#[}"; addr="${addr%]}"
+
   echo
   echo "即将使用以下参数安装："
-  echo "  端口 : ${p}"
-  echo "  SNI  : ${s}"
+  echo "  端口       : ${p}"
+  echo "  SNI        : ${s}"
+  echo "  服务器地址 : ${addr}"
   confirm "确认安装？" y || { info "已取消"; return 0; }
 
-  do_install "$p" "$s"
+  do_install "$p" "$s" "$addr"
 }
 
 # ---------- 主菜单 ----------
@@ -555,12 +695,13 @@ main_menu() {
 
 # ---------- 入口 ----------
 main() {
-  local cmd="menu" cli_port="" cli_sni="" yes="n"
+  local cmd="menu" cli_port="" cli_sni="" cli_addr="" yes="n"
   while [[ $# -gt 0 ]]; do
     case "$1" in
       -h|--help) usage; exit 0 ;;
       -p) shift; cli_port="${1:-}"; [[ -n "$cli_port" ]] || die "-p 需要参数" ;;
       -s) shift; cli_sni="${1:-}"; [[ -n "$cli_sni" ]] || die "-s 需要参数" ;;
+      -a) shift; cli_addr="${1:-}"; [[ -n "$cli_addr" ]] || die "-a 需要参数" ;;
       -y) yes="y" ;;
       install|status|uninstall|menu) cmd="$1" ;;
       *) die "未知参数: $1（使用 -h 查看帮助）" ;;
@@ -575,7 +716,8 @@ main() {
     install)
       [[ -n "$cli_port" ]] && PORT="$cli_port"
       [[ -n "$cli_sni" ]] && SNI="$cli_sni"
-      do_install "$PORT" "$SNI"
+      cli_addr="${cli_addr#[}"; cli_addr="${cli_addr%]}"
+      do_install "$PORT" "$SNI" "$cli_addr"
       ;;
     status)
       print_info || exit 1
