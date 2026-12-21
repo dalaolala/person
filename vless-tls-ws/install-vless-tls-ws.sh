@@ -149,6 +149,112 @@ valid_domain() {
   [[ "$d" =~ ^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$ ]]
 }
 
+# 解析域名得到的全部 A/AAAA 地址
+resolved_domain_ips() {
+  local domain="$1" out=""
+  if command -v getent >/dev/null 2>&1; then
+    out="$({ getent ahosts "$domain" 2>/dev/null || true; } | awk '{print $1}')"
+    if [[ -z "$out" ]]; then
+      out="$({ getent hosts "$domain" 2>/dev/null || true; } | awk '{print $1}')"
+    fi
+  fi
+  if [[ -z "$out" ]] && command -v dig >/dev/null 2>&1; then
+    out="$({ dig +short A "$domain" 2>/dev/null || true; dig +short AAAA "$domain" 2>/dev/null || true; })"
+  fi
+  printf '%s\n' "$out" | awk 'NF && ($0 ~ /^([0-9]{1,3}\.){3}[0-9]{1,3}$/ || $0 ~ /:/)' | sort -u
+}
+
+# 本机网卡上的全局 IP（排除回环、链路本地与自动私有地址）
+local_interface_ips() {
+  local ips="" hi=""
+  if command -v ip >/dev/null 2>&1; then
+    ips="$({ ip -o addr show scope global 2>/dev/null || true; } | awk '{print $4}' | cut -d/ -f1)"
+  fi
+  if command -v hostname >/dev/null 2>&1; then
+    hi="$(hostname -I 2>/dev/null || true)"
+    if [[ -n "$hi" ]]; then
+      ips="${ips}"$'\n'"$(printf '%s' "$hi" | tr ' ' '\n')"
+    fi
+  fi
+  printf '%s\n' "$ips" | awk 'NF && $0 !~ /^127\./ && $0 != "::1" && $0 !~ /^fe80:/ && $0 !~ /^169\.254\./' | sort -u
+}
+
+# 获取本机出站公网 IP（用于云主机 NAT 场景兜底，失败返回空）
+outbound_public_ip() {
+  local family="$1" ip=""
+  command -v curl >/dev/null 2>&1 || return 0
+  if [[ "$family" == "ipv6" ]]; then
+    ip="$(curl -6 --noproxy '*' -fsS --connect-timeout 2 --max-time 4 https://api64.ipify.org 2>/dev/null || true)"
+    if [[ "$ip" == *:* ]]; then printf '%s\n' "$ip"; fi
+  elif [[ "$family" == "ipv4" ]]; then
+    ip="$(curl -4 --noproxy '*' -fsS --connect-timeout 2 --max-time 4 https://api64.ipify.org 2>/dev/null || true)"
+    if [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then printf '%s\n' "$ip"; fi
+  fi
+}
+
+# 检查域名解析结果是否指向本机（family: any / ipv4 / ipv6）
+domain_points_to_local() {
+  local domain="$1" family="${2:-any}"
+  local resolved local_ips ip pub probe_v4=0 probe_v6=0
+
+  resolved="$(resolved_domain_ips "$domain")"
+  local_ips="$(local_interface_ips)"
+
+  if [[ "$family" == "ipv6" ]]; then
+    resolved="$(printf '%s\n' "$resolved" | awk '/:/')"
+    local_ips="$(printf '%s\n' "$local_ips" | awk '/:/')"
+  elif [[ "$family" == "ipv4" ]]; then
+    resolved="$(printf '%s\n' "$resolved" | awk 'NF && !/:/')"
+    local_ips="$(printf '%s\n' "$local_ips" | awk 'NF && !/:/')"
+  fi
+
+  if [[ -z "$resolved" ]]; then
+    if [[ "$family" == "ipv6" ]]; then
+      err "域名 ${domain} 没有可用的 AAAA 解析记录，请先将 AAAA 记录指向本机 IPv6 地址"
+    else
+      err "域名 ${domain} 当前无法解析到任何 IP 地址，请先配置 DNS 的 A/AAAA 记录指向本机"
+    fi
+    return 1
+  fi
+
+  # 优先与本机网卡地址比对
+  while IFS= read -r ip; do
+    [[ -n "$ip" ]] || continue
+    if grep -Fxq "$ip" <<<"$local_ips"; then
+      info "域名 ${domain} 解析到本机地址 ${ip}"
+      return 0
+    fi
+  done <<<"$resolved"
+
+  # 云主机 NAT 场景：比对出站公网 IP
+  while IFS= read -r ip; do
+    [[ -n "$ip" ]] || continue
+    if [[ "$ip" == *:* ]]; then probe_v6=1; else probe_v4=1; fi
+  done <<<"$resolved"
+  if [[ "$probe_v6" -eq 1 ]]; then
+    pub="$(outbound_public_ip ipv6)"
+    if [[ -n "$pub" ]] && grep -Fxq "$pub" <<<"$resolved"; then
+      info "域名 ${domain} 解析到本机公网 IPv6 ${pub}"
+      return 0
+    fi
+  fi
+  if [[ "$probe_v4" -eq 1 ]]; then
+    pub="$(outbound_public_ip ipv4)"
+    if [[ -n "$pub" ]] && grep -Fxq "$pub" <<<"$resolved"; then
+      info "域名 ${domain} 解析到本机公网 IPv4 ${pub}"
+      return 0
+    fi
+  fi
+
+  err "域名 ${domain} 未指向本机："
+  err "  域名解析 IP : $(printf '%s\n' "$resolved" | tr '\n' ' ')"
+  if [[ -n "$local_ips" ]]; then
+    err "  本机接口 IP : $(printf '%s\n' "$local_ips" | tr '\n' ' ')"
+  fi
+  err "  请修改 DNS 的 A/AAAA 记录指向本机公网 IP 后重试"
+  return 1
+}
+
 valid_ws_path() {
   [[ "$1" =~ ^/[A-Za-z0-9._~/-]*$ ]] && [[ "$1" != "/" ]] && [[ "$1" != *..* ]]
 }
@@ -1001,6 +1107,13 @@ do_install() {
   fi
   IP_MODE="$ip_mode"
 
+  # 安装前严格检查域名是否解析到本机 IP
+  local dns_family="any"
+  if [[ "$ip_mode" == "ipv6" ]]; then dns_family="ipv6"; fi
+  if ! domain_points_to_local "$domain" "$dns_family"; then
+    die "域名 ${domain} 解析未指向本机 IP，已中止安装"
+  fi
+
   info "开始安装 ${APP_NAME} v${VERSION}"
   info "域名: ${domain} | WS 路径: ${ws_path} | 内部端口: ${internal_port} | 邮箱: ${email}"
   info "网络监听模式: $(ip_mode_label)"
@@ -1016,13 +1129,6 @@ do_install() {
   if [[ "$picked" != "$internal_port" ]]; then
     warn "内部端口 ${internal_port} 已被占用，改用空闲端口 ${picked}"
     internal_port="$picked"
-  fi
-
-  # DNS 预检查（仅提示，不阻止）
-  if command -v getent >/dev/null 2>&1; then
-    if ! getent hosts "$domain" >/dev/null 2>&1; then
-      warn "域名 ${domain} 当前无法解析，证书申请可能失败；请确认 DNS 已指向本机"
-    fi
   fi
 
   mkdir -p "$BASE_DIR/backups"
@@ -1362,8 +1468,12 @@ menu_install() {
     fi
     domain="${domain,,}"
     domain="${domain#http://}"; domain="${domain#https://}"; domain="${domain%%/*}"
-    if valid_domain "$domain"; then break; fi
-    err "域名格式无效: ${domain:-<空>}，请重新输入"
+    if ! valid_domain "$domain"; then
+      err "域名格式无效: ${domain:-<空>}，请重新输入"
+      continue
+    fi
+    if domain_points_to_local "$domain" any; then break; fi
+    warn "域名 ${domain} 解析未指向本机，请先修改 DNS 解析或重新输入域名"
   done
 
   # 邮箱
@@ -1410,6 +1520,10 @@ menu_install() {
         fi
         if ! ipv6_loopback_available; then
           err "未检测到 IPv6 回环地址 ::1，无法选择纯 IPv6 模式"
+          continue
+        fi
+        if ! domain_points_to_local "$domain" ipv6; then
+          err "纯 IPv6 模式需要域名 AAAA 记录指向本机 IPv6 地址；请先修改 DNS，或选择 1) 自动模式"
           continue
         fi
         ip_mode="ipv6"
