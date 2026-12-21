@@ -56,15 +56,25 @@ sudo bash install-vless-reality.sh
   0) 退出
 ```
 
-选择 `1`，按提示输入端口与伪装域名（直接回车使用默认值）并确认即可。
+选择 `1`，按提示输入端口，然后从三个 REALITY 伪装域名（SNI）候选中选择或手动输入（直接回车使用默认）：
+
+```
+请选择 REALITY 伪装域名 (SNI)：
+  1) www.apple.com
+  2) www.yahoo.com
+  3) www.samsung.com
+  4) 手动输入其他域名
+```
+
+确认参数后即可开始安装。
 
 ## 非交互用法
 
 ```bash
-# 使用默认参数安装（端口 443，SNI www.microsoft.com）
+# 使用默认参数安装（端口 443，SNI www.apple.com）
 sudo bash install-vless-reality.sh install
 
-# 自定义端口与 SNI
+# 自定义端口与 SNI（可用候选：www.apple.com / www.yahoo.com / www.samsung.com）
 sudo bash install-vless-reality.sh install -p 8443 -s www.apple.com
 
 # 手动指定对外连接地址（IPv4 / IPv6 / 域名均可，IPv6 无需写方括号）
@@ -88,7 +98,7 @@ bash install-vless-reality.sh -h
 脚本会输出服务器地址、端口、UUID、SNI、PublicKey、ShortId 以及完整分享链接，例如：
 
 ```
-vless://<UUID>@<IP>:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=<PUBLIC_KEY>&sid=<SHORT_ID>&spx=%2F&type=tcp&headerType=none#VLESS-Reality
+vless://<UUID>@<IP>:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.apple.com&fp=chrome&pbk=<PUBLIC_KEY>&sid=<SHORT_ID>&spx=%2F&type=tcp&headerType=none#VLESS-Reality
 ```
 
 将该链接导入 v2rayN / NekoBox / v2rayNG / Sing-box 等支持 REALITY 的客户端即可使用，客户端参数需与输出保持一致：
@@ -100,7 +110,7 @@ vless://<UUID>@<IP>:443?encryption=none&flow=xtls-rprx-vision&security=reality&s
 | 加密 | none |
 | 流控 Flow | xtls-rprx-vision |
 | 安全 | reality |
-| SNI | 安装时指定的域名（默认 `www.microsoft.com`） |
+| SNI | 安装时选择的伪装域名（默认 `www.apple.com`，交互可选 `www.apple.com` / `www.yahoo.com` / `www.samsung.com` 或自定义） |
 | 指纹 fp | chrome |
 | PublicKey (pbk) | 脚本输出值 |
 | ShortId (sid) | 脚本输出值 |

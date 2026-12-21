@@ -11,9 +11,11 @@
 set -euo pipefail
 
 APP_NAME="VLESS-REALITY"
-VERSION="1.4.0"
+VERSION="1.5.0"
 PORT="443"
-SNI="www.microsoft.com"
+SNI="www.apple.com"
+# REALITY 伪装域名(SNI)候选：均为支持 TLS 1.3 / H2 / X25519 的稳定站点（非微软）
+SNI_OPTIONS=("www.apple.com" "www.yahoo.com" "www.samsung.com")
 CONFIG_DIR="/usr/local/etc/xray"
 CONFIG_FILE="${CONFIG_DIR}/config.json"
 INFO_FILE="${CONFIG_DIR}/vless-reality.info"
@@ -45,7 +47,7 @@ ${APP_NAME} 管理脚本
 
 参数:
   -p  监听端口，默认 443（推荐 443）
-  -s  REALITY 伪装目标域名(SNI)，默认 www.microsoft.com
+  -s  REALITY 伪装目标域名(SNI)，默认 www.apple.com（交互安装可选 www.apple.com / www.yahoo.com / www.samsung.com 或自定义）
   -a  对外连接地址(IPv4/IPv6/域名)，默认自动检测（优先本机公网地址，纯 IPv6 主机使用 IPv6）
   -y  卸载时跳过确认
 EOF
@@ -625,16 +627,52 @@ menu_install() {
     confirm "是否继续？" n || { info "已取消"; return 0; }
   fi
 
-  local def_port def_sni def_ip p s addr
+  local def_port cur_sni def_ip p s addr
+  local i def_choice=1 custom_def
   def_port="$(get_info PORT 2>/dev/null || true)"; def_port="${def_port:-443}"
-  def_sni="$(get_info SNI 2>/dev/null || true)"; def_sni="${def_sni:-www.microsoft.com}"
+  cur_sni="$(get_info SNI 2>/dev/null || true)"
 
   read -rp "监听端口 [回车默认 ${def_port}]: " p || return 0
   p="${p:-$def_port}"
   [[ "$p" =~ ^[0-9]+$ ]] && (( p >= 1 && p <= 65535 )) || { err "端口无效，需为 1-65535 的数字"; return 1; }
 
-  read -rp "伪装域名 SNI [回车默认 ${def_sni}]: " s || return 0
-  s="${s:-$def_sni}"
+  # 伪装域名(SNI)选择：三个候选站点 + 自定义
+  echo
+  echo "请选择 REALITY 伪装域名 (SNI)："
+  for i in "${!SNI_OPTIONS[@]}"; do
+    echo "  $((i + 1))) ${SNI_OPTIONS[$((i))]}"
+  done
+  echo "  4) 手动输入其他域名"
+  if [[ -n "$cur_sni" ]]; then
+    custom_def="$cur_sni"
+    def_choice=4
+    for i in "${!SNI_OPTIONS[@]}"; do
+      if [[ "$cur_sni" == "${SNI_OPTIONS[$((i))]}" ]]; then def_choice=$((i + 1)); fi
+    done
+    # 旧配置若是微软域名则不再作为默认，改为候选站点的第一个
+    if [[ "$cur_sni" == *microsoft.com ]]; then
+      def_choice=1
+      custom_def="${SNI_OPTIONS[0]}"
+    fi
+  else
+    custom_def="${SNI_OPTIONS[0]}"
+  fi
+  local choice
+  read -rp "请选择 [1-4，回车默认 ${def_choice}]: " choice || return 0
+  choice="${choice:-$def_choice}"
+  case "$choice" in
+    1|2|3)
+      s="${SNI_OPTIONS[$((choice - 1))]}"
+      ;;
+    4)
+      read -rp "请输入伪装域名(SNI) [回车默认 ${custom_def}]: " s || return 0
+      s="${s:-$custom_def}"
+      ;;
+    *)
+      err "无效选项: ${choice}，请输入 1-4"
+      return 1
+      ;;
+  esac
   [[ -n "$s" ]] || { err "SNI 不能为空"; return 1; }
 
   info "检测本机对外地址..."
