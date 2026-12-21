@@ -18,7 +18,11 @@ CONFIG_FILE="${CONFIG_DIR}/config.json"
 INFO_FILE="${CONFIG_DIR}/vless-reality.info"
 SERVICE="xray"
 XRAY_BIN="/usr/local/bin/xray"
-INSTALL_URL="https://github.com/XTLS/Xray-install/raw/main/install-release.sh"
+XRAY_UNIT="/etc/systemd/system/xray.service"
+XRAY_SHARE_DIR="/usr/local/share/xray"
+LOG_FILE="/var/log/vless-reality-install.log"
+# 可选：自定义下载镜像前缀，例如 XRAY_MIRROR="https://ghfast.top/" bash $0 install
+XRAY_MIRROR="${XRAY_MIRROR:-}"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; BOLD='\033[1m'; NC='\033[0m'
 info() { echo -e "${CYAN}[信息]${NC} $*"; }
@@ -88,28 +92,135 @@ get_public_ip() {
 # ---------- 依赖 & Xray 安装 ----------
 install_deps() {
   info "检查并安装基础依赖..."
-  if command -v apt-get >/dev/null 2>&1; then
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get update -qq >/dev/null 2>&1 || true
-    apt-get install -y -qq curl ca-certificates openssl unzip >/dev/null 2>&1 || true
-  elif command -v dnf >/dev/null 2>&1; then
-    dnf install -y -q curl ca-certificates openssl unzip >/dev/null 2>&1 || true
-  elif command -v yum >/dev/null 2>&1; then
-    yum install -y -q curl ca-certificates openssl unzip >/dev/null 2>&1 || true
-  elif command -v apk >/dev/null 2>&1; then
-    apk add --no-cache curl ca-certificates openssl unzip >/dev/null 2>&1 || true
-  fi
+  {
+    if command -v apt-get >/dev/null 2>&1; then
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update -qq
+      apt-get install -y -qq curl ca-certificates openssl unzip
+    elif command -v dnf >/dev/null 2>&1; then
+      dnf install -y -q curl ca-certificates openssl unzip
+    elif command -v yum >/dev/null 2>&1; then
+      yum install -y -q curl ca-certificates openssl unzip
+    elif command -v apk >/dev/null 2>&1; then
+      apk add --no-cache curl ca-certificates openssl unzip
+    fi
+  } >>"$LOG_FILE" 2>&1 || true
   command -v curl >/dev/null 2>&1 || die "未找到 curl，请手动安装后重试"
+  command -v openssl >/dev/null 2>&1 || die "未找到 openssl，请手动安装后重试"
+}
+
+arch_asset() {
+  local m
+  m="$(uname -m)"
+  case "$m" in
+    x86_64|amd64)       echo "Xray-linux-64.zip" ;;
+    aarch64|arm64)      echo "Xray-linux-arm64-v8a.zip" ;;
+    armv7l|armv7)       echo "Xray-linux-arm32-v7a.zip" ;;
+    i386|i686)          echo "Xray-linux-32.zip" ;;
+    riscv64)            echo "Xray-linux-riscv64.zip" ;;
+    *) return 1 ;;
+  esac
+}
+
+download_xray_zip() {
+  local asset="$1" dest="$2"
+  local base="https://github.com/XTLS/Xray-core/releases/latest/download/${asset}"
+  local sources=()
+  [[ -n "$XRAY_MIRROR" ]] && sources+=("${XRAY_MIRROR%/}/${base}")
+  sources+=(
+    "$base"
+    "https://ghfast.top/${base}"
+    "https://gh-proxy.com/${base}"
+    "https://ghproxy.net/${base}"
+  )
+  local url
+  for url in "${sources[@]}"; do
+    info "尝试下载: ${url}"
+    rm -f "$dest"
+    if curl -fL --connect-timeout 15 --max-time 300 --retry 1 -o "$dest" "$url" >>"$LOG_FILE" 2>&1; then
+      if unzip -tq "$dest" >/dev/null 2>&1; then
+        ok "下载成功: ${url}"
+        return 0
+      fi
+      warn "压缩包校验失败（可能返回了错误页面），换下一个源"
+    else
+      warn "该源下载失败，换下一个源"
+    fi
+  done
+  rm -f "$dest"
+  return 1
+}
+
+ensure_xray_unit() {
+  cat > "$XRAY_UNIT" <<EOF
+[Unit]
+Description=Xray Service (VLESS + REALITY)
+Documentation=https://github.com/XTLS/Xray-core
+After=network.target nss-lookup.target
+
+[Service]
+User=root
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ExecStart=${XRAY_BIN} run -config ${CONFIG_FILE}
+Restart=on-failure
+RestartPreventExitStatus=23
+LimitNPROC=10000
+LimitNOFILE=1000000
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  chmod 644 "$XRAY_UNIT"
+  systemctl daemon-reload
 }
 
 install_xray() {
   if xray_exists; then
     ok "检测到 Xray 已安装: $("$(xray_bin)" version 2>/dev/null | head -n1)"
-    return
+    return 0
   fi
-  info "下载并安装 Xray-core..."
-  bash -c "$(curl -fsSL "$INSTALL_URL")" @ install >/dev/null 2>&1 \
-    || die "Xray 安装失败，请检查能否访问 GitHub"
+  command -v unzip >/dev/null 2>&1 || die "缺少 unzip，请先手动安装（apt install unzip / dnf install unzip）后重试"
+
+  local asset
+  asset="$(arch_asset)" || die "不支持的 CPU 架构: $(uname -m)"
+  info "下载 Xray-core (${asset})..."
+  : > "$LOG_FILE"
+
+  local tmp zip
+  tmp="$(mktemp -d)"
+  zip="${tmp}/xray.zip"
+  if ! download_xray_zip "$asset" "$zip"; then
+    err "Xray-core 下载失败，所有下载源均不可用。"
+    echo "--- 下载日志（最后 20 行）---"
+    tail -n 20 "$LOG_FILE" 2>/dev/null || true
+    echo "---------------------------"
+    echo "排查建议："
+    echo "  1. 检查能否访问 https://github.com 与 https://objects.githubusercontent.com"
+    echo "  2. 指定自定义镜像：XRAY_MIRROR=\"https://你的镜像域名/\" bash $0 install"
+    echo "  3. 手动下载 ${asset} 到服务器后重试，或解压后放置二进制："
+    echo "     unzip -o ${asset} -d /tmp/xray-pkg && install -m 755 /tmp/xray-pkg/xray ${XRAY_BIN}"
+    rm -rf "$tmp"
+    return 1
+  fi
+
+  if ! unzip -oq "$zip" -d "${tmp}/pkg" >/dev/null 2>&1 || [[ ! -f "${tmp}/pkg/xray" ]]; then
+    err "解压失败，压缩包内容异常（缺少 xray 二进制）"
+    rm -rf "$tmp"
+    return 1
+  fi
+
+  install -m 755 "${tmp}/pkg/xray" "$XRAY_BIN"
+  mkdir -p "$XRAY_SHARE_DIR"
+  local f
+  for f in geoip.dat geosite.dat; do
+    if [[ -f "${tmp}/pkg/${f}" ]]; then
+      install -m 644 "${tmp}/pkg/${f}" "${XRAY_SHARE_DIR}/${f}"
+    fi
+  done
+  rm -rf "$tmp"
+
   xray_exists || die "未找到 xray 可执行文件"
   ok "Xray 安装完成: $("$(xray_bin)" version 2>/dev/null | head -n1)"
 }
@@ -213,21 +324,18 @@ do_install() {
   "outbounds": [
     { "protocol": "freedom", "tag": "direct" },
     { "protocol": "blackhole", "tag": "block" }
-  ],
-  "routing": {
-    "domainStrategy": "AsIs",
-    "rules": [
-      { "type": "field", "ip": [ "geoip:private" ], "outboundTag": "block" }
-    ]
-  }
+  ]
 }
 EOF
   chmod 600 "$CONFIG_FILE"
 
-  "$bin" run -test -config "$CONFIG_FILE" >/dev/null 2>&1 || die "配置校验失败，请检查 ${CONFIG_FILE}"
+  if ! "$bin" run -test -config "$CONFIG_FILE" >/dev/null 2>&1; then
+    "$bin" run -test -config "$CONFIG_FILE" || true
+    die "配置校验失败，请检查 ${CONFIG_FILE}"
+  fi
   ok "配置文件已写入并通过校验: ${CONFIG_FILE}"
 
-  systemctl daemon-reload
+  ensure_xray_unit
   systemctl enable "$SERVICE" >/dev/null 2>&1 || true
   systemctl restart "$SERVICE"
   sleep 1
@@ -322,36 +430,15 @@ do_uninstall() {
   systemctl stop "$SERVICE" >/dev/null 2>&1 || true
   systemctl disable "$SERVICE" >/dev/null 2>&1 || true
 
-  if [[ -f /usr/local/bin/xray ]] || command -v xray >/dev/null 2>&1; then
-    info "卸载 Xray-core..."
-    if curl -fsSL --max-time 20 "$INSTALL_URL" -o /tmp/xray-install.sh 2>/dev/null \
-       && bash /tmp/xray-install.sh @ remove --purge >/dev/null 2>&1; then
-      ok "已通过官方脚本卸载 Xray"
-    else
-      warn "官方卸载脚本不可用，改为手动清理"
-      rm -f /usr/local/bin/xray /usr/bin/xray /etc/systemd/system/xray.service 2>/dev/null || true
-      rm -rf /usr/local/etc/xray /usr/local/share/xray /var/log/xray /etc/xray 2>/dev/null || true
-      systemctl daemon-reload
-    fi
-    rm -f /tmp/xray-install.sh 2>/dev/null || true
-  fi
-
-  rm -f "$INFO_FILE" 2>/dev/null || true
-  rm -rf "$CONFIG_DIR" 2>/dev/null || true
+  info "清理 Xray-core 与配置文件..."
+  rm -f "$XRAY_BIN" /usr/bin/xray "$XRAY_UNIT" 2>/dev/null || true
+  rm -rf "$CONFIG_DIR" "$XRAY_SHARE_DIR" /var/log/xray /etc/xray 2>/dev/null || true
+  rm -f "$LOG_FILE" 2>/dev/null || true
+  systemctl daemon-reload 2>/dev/null || true
   close_port "$old_port"
 
-  # 兜底清理
-  local leftovers=0
-  if [[ -e "$XRAY_BIN" ]]; then rm -f "$XRAY_BIN" 2>/dev/null || true; leftovers=1; fi
-  if [[ -d "$CONFIG_DIR" ]]; then rm -rf "$CONFIG_DIR" 2>/dev/null || true; leftovers=1; fi
-  if [[ -f "/etc/systemd/system/${SERVICE}.service" ]]; then
-    rm -f "/etc/systemd/system/${SERVICE}.service" 2>/dev/null || true
-    leftovers=1
-  fi
-  if [[ "$leftovers" -eq 1 ]]; then systemctl daemon-reload 2>/dev/null || true; fi
-
   echo
-  if xray_exists || [[ -f "$CONFIG_FILE" ]]; then
+  if [[ -e "$XRAY_BIN" || -f "$CONFIG_FILE" || -f "$XRAY_UNIT" ]]; then
     err "卸载未完全成功，请手动检查 ${XRAY_BIN} 与 ${CONFIG_DIR}"
     return 1
   fi

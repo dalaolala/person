@@ -4,7 +4,7 @@
 
 ## 特性
 
-- 一键安装：自动安装依赖与 Xray-core，生成 UUID / x25519 密钥 / ShortId，写入并校验配置
+- 一键安装：自动安装依赖并下载安装 Xray-core（支持多下载源自动回退），生成 UUID / x25519 密钥 / ShortId，写入并校验配置
 - 交互式菜单：安装/重新配置、查看配置与链接、服务管理、卸载
 - 自动注册 systemd 服务并设置开机自启
 - 自动放行 ufw / firewalld 端口
@@ -106,10 +106,32 @@ journalctl -u xray -f      # 实时查看日志
 配置文件：`/usr/local/etc/xray/config.json`
 安装信息：`/usr/local/etc/xray/vless-reality.info`
 
+## 下载失败 / 网络受限排查
+
+脚本下载 Xray-core 时会自动依次尝试 GitHub 直连与多个加速镜像，并把详细下载过程记录到 `/var/log/vless-reality-install.log`。
+
+如果全部源都失败，可指定自己的镜像前缀（会把镜像拼在 GitHub 下载链接之前）：
+
+```bash
+XRAY_MIRROR="https://ghfast.top/" bash install-vless-reality.sh install
+```
+
+也可以手动下载对应架构的压缩包（如 `Xray-linux-64.zip`），上传到服务器后放到 `/usr/local/bin/xray`：
+
+```bash
+mkdir -p /tmp/xray-pkg
+unzip -o Xray-linux-64.zip -d /tmp/xray-pkg
+install -m 755 /tmp/xray-pkg/xray /usr/local/bin/xray
+# 然后再执行脚本的「安装 / 重新配置」，脚本会检测到已安装的 xray 并继续
+```
+
+下载日志查看：`tail -n 50 /var/log/vless-reality-install.log`
+
 ## 注意事项
 
 - 云服务器需在安全组 / 控制台防火墙中放行对应 TCP 端口。
 - 443 端口如被 Nginx/Caddy 等占用，请先停止占用进程或改用其他端口（如 8443）。
+- 若系统没有 `unzip`，脚本会尝试自动安装；如仍缺失请手动安装后重试。
 - 重新安装会生成新的 UUID 与密钥并覆盖原配置，旧客户端链接将失效（原配置会自动备份为 `config.json.bak.*`）。
 - 卸载会删除 Xray 二进制、配置与备份文件，操作不可恢复。
 
