@@ -40,7 +40,7 @@ ${APP_NAME} 管理脚本
 
 用法:
   bash $0                          交互式菜单（推荐）
-  bash $0 install [-p 端口] [-s 伪装域名] [-a 对外地址]
+  bash $0 install [-p 端口] [-s 伪装域名] [-a 对外地址] [-n 名称]
   bash $0 status                   查看运行状态与客户端链接
   bash $0 uninstall                卸载（非交互，需加 -y 确认）
   bash $0 -h                       显示帮助
@@ -49,6 +49,7 @@ ${APP_NAME} 管理脚本
   -p  监听端口，默认 443（推荐 443）
   -s  REALITY 伪装目标域名(SNI)，默认 www.apple.com（交互安装可选 www.apple.com / www.yahoo.com / www.samsung.com 或自定义）
   -a  对外连接地址(IPv4/IPv6/域名)，默认自动检测（优先本机公网地址，纯 IPv6 主机使用 IPv6）
+  -n  客户端链接中显示的节点名称，默认 VLESS-Reality
   -y  卸载时跳过确认
 EOF
 }
@@ -402,9 +403,10 @@ EOF
 }
 
 do_install() {
-  local p="$1" s="$2" addr="${3:-}"
+  local p="$1" s="$2" addr="${3:-}" name="${4:-}"
   [[ "$p" =~ ^[0-9]+$ ]] && (( p >= 1 && p <= 65535 )) || die "端口无效: $p"
   [[ -n "$s" ]] || die "SNI 不能为空"
+  [[ -n "$name" ]] || name="VLESS-Reality"
 
   install_deps
   install_xray
@@ -497,6 +499,7 @@ UUID=${uuid}
 PUB_KEY=${pub}
 SID=${sid}
 IP=${ip}
+NAME=${name}
 INSTALLED_AT=$(date '+%Y-%m-%d %H:%M:%S')
 EOF
   chmod 600 "$INFO_FILE"
@@ -505,11 +508,24 @@ EOF
   print_info
 }
 
+encode_link_name() {
+  local s="$1" out="" c i
+  local LC_ALL=C
+  for ((i = 0; i < ${#s}; i++)); do
+    c="${s:i:1}"
+    case "$c" in
+      [A-Za-z0-9._~-]) out+="$c" ;;
+      *) out+="$(printf '%%%02X' "'$c")" ;;
+    esac
+  done
+  echo "$out"
+}
+
 build_link() {
-  local uuid="$1" ip="$2" p="$3" s="$4" pub="$5" sid="$6" host="$2"
+  local uuid="$1" ip="$2" p="$3" s="$4" pub="$5" sid="$6" name="${7:-VLESS-Reality}" host="$2"
   # IPv6 地址在链接中必须用方括号包裹
   if [[ "$ip" == *:* && "$ip" != \[* ]]; then host="[${ip}]"; fi
-  echo "vless://${uuid}@${host}:${p}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${s}&fp=chrome&pbk=${pub}&sid=${sid}&spx=%2F&type=tcp&headerType=none#VLESS-Reality"
+  echo "vless://${uuid}@${host}:${p}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${s}&fp=chrome&pbk=${pub}&sid=${sid}&spx=%2F&type=tcp&headerType=none#$(encode_link_name "$name")"
 }
 
 print_info() {
@@ -518,17 +534,19 @@ print_info() {
     return 1
   fi
 
-  local p s uuid pub sid ip at status_text link
+  local p s uuid pub sid ip at name status_text link
   p="$(get_info PORT)"; s="$(get_info SNI)"; uuid="$(get_info UUID)"
   pub="$(get_info PUB_KEY)"; sid="$(get_info SID)"; ip="$(get_info IP)"
-  at="$(get_info INSTALLED_AT)"
+  at="$(get_info INSTALLED_AT)"; name="$(get_info NAME 2>/dev/null || true)"
+  [[ -n "$name" ]] || name="VLESS-Reality"
 
   if is_active; then status_text="${GREEN}运行中${NC}"; else status_text="${RED}未运行${NC}"; fi
-  link="$(build_link "$uuid" "$ip" "$p" "$s" "$pub" "$sid")"
+  link="$(build_link "$uuid" "$ip" "$p" "$s" "$pub" "$sid" "$name")"
 
   echo -e "${GREEN}==================== ${APP_NAME} 信息 ====================${NC}"
   echo -e "服务状态   : ${status_text}"
   echo -e "安装时间   : ${at}"
+  echo -e "节点名称   : ${name}"
   if [[ "$ip" == *:* ]]; then
     echo -e "服务器地址 : ${ip} (IPv6)"
   else
@@ -627,10 +645,11 @@ menu_install() {
     confirm "是否继续？" n || { info "已取消"; return 0; }
   fi
 
-  local def_port cur_sni def_ip p s addr
+  local def_port cur_sni def_ip def_name p s addr name
   local i def_choice=1 custom_def
   def_port="$(get_info PORT 2>/dev/null || true)"; def_port="${def_port:-443}"
   cur_sni="$(get_info SNI 2>/dev/null || true)"
+  def_name="$(get_info NAME 2>/dev/null || true)"; def_name="${def_name:-VLESS-Reality}"
 
   read -rp "监听端口 [回车默认 ${def_port}]: " p || return 0
   p="${p:-$def_port}"
@@ -688,14 +707,18 @@ menu_install() {
   addr="${addr:-$def_ip}"
   addr="${addr#[}"; addr="${addr%]}"
 
+  read -rp "节点名称（客户端显示名称）[回车默认 ${def_name}]: " name || return 0
+  name="${name:-$def_name}"
+
   echo
   echo "即将使用以下参数安装："
   echo "  端口       : ${p}"
   echo "  SNI        : ${s}"
   echo "  服务器地址 : ${addr}"
+  echo "  节点名称   : ${name}"
   confirm "确认安装？" y || { info "已取消"; return 0; }
 
-  do_install "$p" "$s" "$addr"
+  do_install "$p" "$s" "$addr" "$name"
 }
 
 # ---------- 主菜单 ----------
@@ -733,13 +756,14 @@ main_menu() {
 
 # ---------- 入口 ----------
 main() {
-  local cmd="menu" cli_port="" cli_sni="" cli_addr="" yes="n"
+  local cmd="menu" cli_port="" cli_sni="" cli_addr="" cli_name="" yes="n"
   while [[ $# -gt 0 ]]; do
     case "$1" in
       -h|--help) usage; exit 0 ;;
       -p) shift; cli_port="${1:-}"; [[ -n "$cli_port" ]] || die "-p 需要参数" ;;
       -s) shift; cli_sni="${1:-}"; [[ -n "$cli_sni" ]] || die "-s 需要参数" ;;
       -a) shift; cli_addr="${1:-}"; [[ -n "$cli_addr" ]] || die "-a 需要参数" ;;
+      -n) shift; cli_name="${1:-}"; [[ -n "$cli_name" ]] || die "-n 需要参数" ;;
       -y) yes="y" ;;
       install|status|uninstall|menu) cmd="$1" ;;
       *) die "未知参数: $1（使用 -h 查看帮助）" ;;
@@ -755,7 +779,9 @@ main() {
       [[ -n "$cli_port" ]] && PORT="$cli_port"
       [[ -n "$cli_sni" ]] && SNI="$cli_sni"
       cli_addr="${cli_addr#[}"; cli_addr="${cli_addr%]}"
-      do_install "$PORT" "$SNI" "$cli_addr"
+      [[ -n "$cli_name" ]] || cli_name="$(get_info NAME 2>/dev/null || true)"
+      [[ -n "$cli_name" ]] || cli_name="VLESS-Reality"
+      do_install "$PORT" "$SNI" "$cli_addr" "$cli_name"
       ;;
     status)
       print_info || exit 1

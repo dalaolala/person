@@ -59,7 +59,7 @@ ${APP_NAME} 管理脚本
 
 用法:
   bash $0                          交互式菜单（推荐）
-  bash $0 install [-d 域名] [-e 邮箱] [-p WS路径] [-i 内部端口] [-6]
+  bash $0 install [-d 域名] [-e 邮箱] [-p WS路径] [-i 内部端口] [-n 名称] [-6]
   bash $0 status                   查看服务状态、证书与客户端链接
   bash $0 uninstall [-y]           卸载（-y 跳过确认）
   bash $0 -h                       显示帮助
@@ -68,6 +68,7 @@ ${APP_NAME} 管理脚本
   -d  服务器域名（需已解析到本机，申请证书必需）
   -e  证书申请邮箱（默认 admin@域名）
   -p  WebSocket 路径，例如 /ws（默认随机生成 /ws-xxxxxxxx）
+  -n  客户端链接中显示的节点名称，默认 VLESS-TLS-WS
   -i  Xray 内部监听端口（仅监听本机回环 127.0.0.1 或 ::1，默认 10000，被占用时自动选择空闲端口）
   -6, --ipv6  纯 IPv6 模式：Nginx 仅监听 IPv6，Xray 内部回环使用 ::1（适用于无 IPv4 的主机）
   --auto      自动模式：监听 IPv4，如系统支持 IPv6 则同时监听 IPv6（默认）
@@ -273,6 +274,7 @@ random_ws_path() {
 # 将 WebSocket 路径转成可放入分享链接的形式
 encode_path() {
   local p="$1" out="" c i
+  local LC_ALL=C
   for ((i = 0; i < ${#p}; i++)); do
     c="${p:i:1}"
     case "$c" in
@@ -1142,7 +1144,8 @@ EOF
 
 do_install() {
   local domain="${1:-}" email="${2:-}" ws_path="${3:-}" internal_port="${4:-10000}"
-  local ip_mode="${5:-${IP_MODE:-auto}}"
+  local ip_mode="${5:-${IP_MODE:-auto}}" name="${6:-}"
+  [[ -n "$name" ]] || name="VLESS-TLS-WS"
 
   domain="${domain,,}"
   domain="${domain#http://}"; domain="${domain#https://}"; domain="${domain%%/*}"
@@ -1290,6 +1293,7 @@ WS_PATH=${ws_path}
 INTERNAL_PORT=${internal_port}
 IP_MODE=${IP_MODE}
 UUID=${uuid}
+NAME=${name}
 INSTALLED_AT=$(date '+%Y-%m-%d %H:%M:%S')
 EOF
   chmod 600 "$INFO_FILE"
@@ -1312,8 +1316,8 @@ EOF
 
 # ---------- 信息输出 ----------
 build_link() {
-  local uuid="$1" domain="$2" ws_path="$3"
-  echo "vless://${uuid}@${domain}:443?encryption=none&security=tls&sni=${domain}&fp=chrome&alpn=http%2F1.1&type=ws&host=${domain}&path=$(encode_path "$ws_path")#VLESS-TLS-WS"
+  local uuid="$1" domain="$2" ws_path="$3" name="${4:-VLESS-TLS-WS}"
+  echo "vless://${uuid}@${domain}:443?encryption=none&security=tls&sni=${domain}&fp=chrome&alpn=http%2F1.1&type=ws&host=${domain}&path=$(encode_path "$ws_path")#$(encode_path "$name")"
 }
 
 print_info() {
@@ -1322,10 +1326,11 @@ print_info() {
     return 1
   fi
 
-  local domain email ws_path internal_port uuid at link ip_mode ip_label endpoint
+  local domain email ws_path internal_port uuid at name link ip_mode ip_label endpoint
   domain="$(get_info DOMAIN)"; email="$(get_info EMAIL)"
   ws_path="$(get_info WS_PATH)"; internal_port="$(get_info INTERNAL_PORT)"
   uuid="$(get_info UUID)"; at="$(get_info INSTALLED_AT)"
+  name="$(get_info NAME 2>/dev/null || true)"; [[ -n "$name" ]] || name="VLESS-TLS-WS"
   ip_mode="$(get_info IP_MODE 2>/dev/null || true)"; ip_mode="${ip_mode:-auto}"
   if [[ "$ip_mode" == "ipv6" ]]; then
     ip_label="纯 IPv6（仅监听 IPv6，内部回环 [::1]）"
@@ -1347,12 +1352,13 @@ print_info() {
       cert_text="${RED}无效或与域名不匹配${NC} | ${cert_text}"
     fi
   fi
-  link="$(build_link "$uuid" "$domain" "$ws_path")"
+  link="$(build_link "$uuid" "$domain" "$ws_path" "$name")"
 
   echo -e "${GREEN}==================== ${APP_NAME} 信息 ====================${NC}"
   echo -e "Xray 状态    : ${xray_text}（服务名 ${SERVICE}）"
   echo -e "Nginx 状态   : ${nginx_text}"
   echo -e "域名         : ${domain}"
+  echo -e "节点名称     : ${name}"
   echo -e "安装时间     : ${at}"
   echo -e "证书状态     : ${cert_text}"
   echo -e "网络模式     : ${ip_label}"
@@ -1520,7 +1526,7 @@ menu_install() {
     confirm "是否继续？" n || { info "已取消"; return 0; }
   fi
 
-  local def_domain def_email def_path def_port domain email ws_path internal_port
+  local def_domain def_email def_path def_port domain email ws_path internal_port name
   local def_ip_mode ip_mode mode_choice default_mode_choice ip_label endpoint
   def_domain="$(get_info DOMAIN 2>/dev/null || true)"
   def_email="$(get_info EMAIL 2>/dev/null || true)"
@@ -1528,6 +1534,7 @@ menu_install() {
   def_port="$(get_info INTERNAL_PORT 2>/dev/null || true)"; def_port="${def_port:-10000}"
   def_ip_mode="$(get_info IP_MODE 2>/dev/null || true)"
   if [[ "$def_ip_mode" != "ipv6" && "$def_ip_mode" != "auto" ]]; then def_ip_mode="auto"; fi
+  def_name="$(get_info NAME 2>/dev/null || true)"; def_name="${def_name:-VLESS-TLS-WS}"
 
   # 域名
   while true; do
@@ -1563,6 +1570,10 @@ menu_install() {
     if valid_ws_path "$ws_path"; then break; fi
     err "路径无效：需以 / 开头，仅可包含字母、数字、. _ ~ / -，且不能包含 .."
   done
+
+  # 节点名称
+  read -rp "节点名称（客户端显示名称）[回车默认 ${def_name}]: " name || return 0
+  name="${name:-$def_name}"
 
   # 内部端口
   while true; do
@@ -1617,6 +1628,7 @@ menu_install() {
   echo "  域名         : ${domain}"
   echo "  证书邮箱     : ${email}"
   echo "  WS 路径      : ${ws_path}"
+  echo "  节点名称     : ${name}"
   echo "  网络模式     : ${ip_label}"
   echo "  内部端口     : ${endpoint}:${internal_port}"
   echo "  对外端口     : 80 (ACME) / 443 (HTTPS + WSS)"
@@ -1624,7 +1636,7 @@ menu_install() {
   echo "  证书策略     : 已存在有效证书（剩余 >= ${CERT_MIN_DAYS} 天）时直接复用，不重复申请"
   confirm "确认安装？" y || { info "已取消"; return 0; }
 
-  if ! ( do_install "$domain" "$email" "$ws_path" "$internal_port" "$ip_mode" ); then
+  if ! ( do_install "$domain" "$email" "$ws_path" "$internal_port" "$ip_mode" "$name" ); then
     err "安装失败，请根据上方提示排查（安装日志：${LOG_FILE}）"
   fi
 }
@@ -1698,7 +1710,7 @@ main_menu() {
 
 # ---------- 入口 ----------
 main() {
-  local cmd="menu" cli_domain="" cli_email="" cli_path="" cli_port="" cli_ip_mode="" yes="n"
+  local cmd="menu" cli_domain="" cli_email="" cli_path="" cli_port="" cli_ip_mode="" cli_name="" yes="n"
   while [[ $# -gt 0 ]]; do
     case "$1" in
       -h|--help) usage; exit 0 ;;
@@ -1706,6 +1718,7 @@ main() {
       -e) shift; cli_email="${1:-}"; [[ -n "$cli_email" ]] || die "-e 需要参数" ;;
       -p) shift; cli_path="${1:-}"; [[ -n "$cli_path" ]] || die "-p 需要参数" ;;
       -i) shift; cli_port="${1:-}"; [[ -n "$cli_port" ]] || die "-i 需要参数" ;;
+      -n) shift; cli_name="${1:-}"; [[ -n "$cli_name" ]] || die "-n 需要参数" ;;
       -6|--ipv6) cli_ip_mode="ipv6" ;;
       --auto) cli_ip_mode="auto" ;;
       -y) yes="y" ;;
@@ -1728,7 +1741,9 @@ main() {
       [[ -n "$cli_port" ]] || cli_port="10000"
       [[ -n "$cli_ip_mode" ]] || cli_ip_mode="$(get_info IP_MODE 2>/dev/null || true)"
       [[ -n "$cli_ip_mode" ]] || cli_ip_mode="${IP_MODE:-auto}"
-      do_install "$cli_domain" "$cli_email" "$cli_path" "$cli_port" "$cli_ip_mode"
+      [[ -n "$cli_name" ]] || cli_name="$(get_info NAME 2>/dev/null || true)"
+      [[ -n "$cli_name" ]] || cli_name="VLESS-TLS-WS"
+      do_install "$cli_domain" "$cli_email" "$cli_path" "$cli_port" "$cli_ip_mode" "$cli_name"
       ;;
     status)
       print_info || exit 1
